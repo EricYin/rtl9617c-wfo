@@ -549,6 +549,21 @@ static void __attribute__((section(".rxq"), noinline)) pe_rxq_batch(volatile u32
 	rx_notify_done(mailbox);
 }
 
+/* rx_frame() never admits four-address data to NI. It can join the
+ * ordered ARM queue without reading any peer state from the PE. */
+static inline u32 rx_arm_wds_data(const u8 *buffer, u32 wd)
+{
+	u32 info = *(const u32 *)buffer, written = info & 0x3fff;
+	u32 len = wd & 0x3fff;
+	u32 off = 4 + (wd & BIT(31) ? 32 : 16) + ((wd >> 14) & 3) * 2 +
+		((wd >> 28) & 7) * 16 + (wd & BIT(23) ? 4 : 0);
+
+	if ((wd & (15U << 24)) || (info & 0xc000) != 0xc000 ||
+	    written > RTL_AX_RXQ_BUFFER_BYTES || len < 30 || off + len > written)
+		return 0;
+	return (buffer[off] & 0x0c) == 0x08 && (buffer[off + 1] & 3) == 3;
+}
+
 static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	volatile u32 *mailbox, struct rx_uplink_batch *batch, const u32 *addresses)
 {
@@ -556,7 +571,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	/* Only receive-state handlers serialize subsequent WLAN data. Factory
 	 * paths separate reports; native PHY/DFS/C2H and ordinary control
 	 * handlers do not update receive PN/SN or PS. */
-	u32 software_only = 0;
+	u32 software_only = 0, wait_for_arm = 0;
 	if (mailbox[RTL_AX_RX_ARM_BARRIER]) {
 		if (mailbox[94] == mailbox[95]) {
 			mailbox[RTL_AX_RX_ARM_BARRIER] = 0;
@@ -564,8 +579,8 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 			volatile u32 *ni = (void *)0xb0000000;
 			/* With FE disabled, the ARM ring preserves the order. Keep
 			 * the barrier set so re-enabling FE waits for its entire prefix. */
-			if ((ni[0x2300 / 4] & (BIT(31) | BIT(13))) == (BIT(31) | BIT(13)) &&
-			    (ni[0x38c4 / 4] & BIT(31))) return 0;
+			wait_for_arm = (ni[0x2300 / 4] & (BIT(31) | BIT(13))) ==
+				       (BIT(31) | BIT(13)) && (ni[0x38c4 / 4] & BIT(31));
 			software_only = 1;
 		}
 	}
@@ -575,11 +590,15 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	sync();
 	/* Lookahead may forward a frame or finish discarding an old retry. */
 	u32 completed = *(u32 *)(memory + RX_STATUS + read * 4);
-	if ((completed & RX_NI_PENDING) || completed == RX_ARM_DONE) goto advance;
+	if ((completed & RX_NI_PENDING) || completed == RX_ARM_DONE) {
+		if (wait_for_arm) return 0;
+		goto advance;
+	}
 	u32 item = *(u32 *)(memory + RTL_AX_RX_WORK_IDS + read * 4), id = item & ~RTL_AX_RX_WORK_OLD;
 	u32 buffer_dma = addresses[id];
 	u8 *buffer = uncached(buffer_dma);
 	u32 wd = *(u32 *)(buffer + 4), type = (wd >> 24) & 15;
+	if (wait_for_arm && !rx_arm_wds_data(buffer, wd)) return 0;
 	u32 physts_skip = 0;
 	if (type == 1 && !software_only && mailbox[88] && mailbox[93]) {
 		physts_skip = 1;
