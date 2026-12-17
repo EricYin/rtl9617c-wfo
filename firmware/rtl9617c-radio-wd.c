@@ -599,7 +599,12 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 		word(page + 36, ((flags & BIT(14)) ? BIT(11) : 0) | (aggregate ? (aggregate - 1) & 255 : 0) |
 			((packet & 0x3fff) > 2300 ? (rate & 0x180U) << 16 : 0));
 		word(page + 40, dw10);
-		word(page + 48, rate & BIT(22) ? BIT(27) | BIT(31) : 0);
+		/* Request hardware RTS for ACKed unicast on the four AC rings.
+		 * Dynamic SMPS also requires RTS regardless of the ring.
+		 */
+		word(page + 48, ((rate & BIT(22)) ||
+				 (ring < 4 && !(flags & (BIT(13) | BIT(14))))) ?
+				 BIT(27) | BIT(31) : 0);
 		if (flags & BIT(17)) {
 			u16 checksum = 0;
 #pragma clang loop unroll(disable)
