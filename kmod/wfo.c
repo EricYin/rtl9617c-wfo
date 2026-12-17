@@ -1413,6 +1413,7 @@ static int wfo_rx_context_start(struct wfo_pe *pe)
 	}
 	memset(pe->rx.memory + RTL_AX_RX_WORK_STATUS, 0, 0x800);
 	memset(pe->rx.memory + RTL_AX_RX_REORDER_SEARCH, 0, 12);
+	put_unaligned_le32(0, pe->rx.memory + RTL_AX_RX_MGMT_PPDU);
 	for (i = RTL_AX_RX_WORK_WRITE; i <= RTL_AX_RX_WORK_READ; i++)
 		put_unaligned_le32(0, mailbox + i * 4);
 	for (i = 0; i < 2; i++) {

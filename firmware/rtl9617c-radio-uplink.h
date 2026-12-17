@@ -564,6 +564,60 @@ static inline u32 rx_arm_wds_data(const u8 *buffer, u32 wd)
 	return (buffer[off] & 0x0c) == 0x08 && (buffer[off + 1] & 3) == 3;
 }
 
+/* Decide whether a PPDU_STAT report can be skipped while NI uplink is active.
+ * Reports paired with an ARM-delivered management frame always pass through so
+ * rtw89 populates scan/mgmt RSSI without touching per-MACID 8 ms clocks. */
+static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_physts_skip(
+	volatile u32 *mailbox, u8 *memory, const u8 *buffer, u32 wd)
+{
+	u32 band = (wd >> 22) & 1;
+
+	if (memory[RTL_AX_RX_MGMT_PPDU + band] == (8U | ((*(u32 *)(buffer + 8) >> 4) & 7)))
+		return 0;
+	if (!(wd & BIT(23)) || ((mailbox[94] - mailbox[95]) & 255) >= 192)
+		return 1;
+	u32 bytes = wd & 0x3fff;
+	u32 offset = 4 + (wd & BIT(31) ? 32 : 16) +
+		((wd >> 14) & 3) * 2 + ((wd >> 28) & 7) * 16;
+	if (bytes < 12 || offset + bytes > (*(u32 *)buffer & 0x3fff))
+		return 1;
+	u32 macid = (buffer[offset] & 15) && (buffer[offset + 8] & 1) &&
+		buffer[offset + 9] < 128 ? buffer[offset + 9] : 0;
+	u32 now = *(volatile u32 *)(mailbox[2] + 0xc438) | 1;
+	u32 phy_offset = 0, user = 0;
+	int ra = rtl_ax_ppdu_ra_layout(buffer + offset, bytes,
+		*(u32 *)(buffer + 8) & 15,
+		!!(*(u32 *)(buffer + 16) & BIT(0)), &phy_offset, &user) > 0;
+	int cfo = ra && (buffer[offset + phy_offset + 8] & 31) == 1 &&
+		(user & BIT(1)) && !(user & BIT(4));
+	u32 *last = (void *)(memory + RTL_AX_RX_PHYSTS_QUALIFIED_TSF +
+		macid * RTL_AX_RX_PHYSTS_CLOCKS * sizeof(u32));
+
+	/* Occupancy <192 reserves room before any clock advances. */
+	return !rtl_ax_physts_admit(last, now, ra, cfo);
+}
+
+/* Mirror rtw89_core_rx()'s pending management-frame queue per band once a
+ * work item commits (never before an ARM-ring-full retry). */
+static void __attribute__((section(".rxq"), noinline, minsize)) rx_mgmt_ppdu_track(
+	u8 *memory, const u8 *buffer, u32 wd, u32 delivered)
+{
+	u8 *slot = memory + RTL_AX_RX_MGMT_PPDU + ((wd >> 22) & 1);
+	u32 type = (wd >> 24) & 15;
+
+	if (!type) {
+		u32 cnt = (*(u32 *)(buffer + 8) >> 4) & 7;
+		if (delivered && (wd & BIT(31)) &&
+		    (*(u32 *)buffer & 0x3fff) >= 36 &&
+		    !(*(u32 *)(buffer + 20) & 3))
+			*slot = 8U | cnt;
+		else if (*slot != (8U | cnt))
+			*slot = 0;
+	} else if (type == 1 && delivered) {
+		*slot = 0;
+	}
+}
+
 static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	volatile u32 *mailbox, struct rx_uplink_batch *batch, const u32 *addresses)
 {
@@ -599,32 +653,8 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	u8 *buffer = uncached(buffer_dma);
 	u32 wd = *(u32 *)(buffer + 4), type = (wd >> 24) & 15;
 	if (wait_for_arm && !rx_arm_wds_data(buffer, wd)) return 0;
-	u32 physts_skip = 0;
-	if (type == 1 && !software_only && mailbox[88] && mailbox[93]) {
-		physts_skip = 1;
-		if ((wd & BIT(23)) && ((mailbox[94] - mailbox[95]) & 255) < 192) {
-			u32 bytes = wd & 0x3fff;
-			u32 offset = 4 + (wd & BIT(31) ? 32 : 16) +
-				((wd >> 14) & 3) * 2 + ((wd >> 28) & 7) * 16;
-			if (bytes >= 12 && offset + bytes <= (*(u32 *)buffer & 0x3fff)) {
-				u32 macid = (buffer[offset] & 15) && (buffer[offset + 8] & 1) &&
-					buffer[offset + 9] < 128 ? buffer[offset + 9] : 0;
-				u32 now = *(volatile u32 *)(mailbox[2] + 0xc438) | 1;
-				u32 phy_offset = 0, user = 0;
-				int ra = rtl_ax_ppdu_ra_layout(buffer + offset, bytes,
-					*(u32 *)(buffer + 8) & 15,
-					!!(*(u32 *)(buffer + 16) & BIT(0)), &phy_offset, &user) > 0;
-				int cfo = ra && (buffer[offset + phy_offset + 8] & 31) == 1 &&
-					(user & BIT(1)) && !(user & BIT(4));
-				u32 *last = (void *)(memory + RTL_AX_RX_PHYSTS_QUALIFIED_TSF +
-					macid * RTL_AX_RX_PHYSTS_CLOCKS * sizeof(u32));
-
-				/* Occupancy <192 reserves room before any clock advances. */
-				if (rtl_ax_physts_admit(last, now, ra, cfo))
-					physts_skip = 0;
-			}
-		}
-	}
+	u32 physts_skip = type == 1 && !software_only && mailbox[88] && mailbox[93] ?
+		rx_physts_skip(mailbox, memory, buffer, wd) : 0;
 	u32 reorder = 0, owner = ((item & RTL_AX_RX_WORK_OLD) && type == 8) || physts_skip ?
 		RX_ARM_DONE : (software_only || type) ? 0 : rx_uplink(mailbox, buffer, buffer_dma, &reorder, batch);
 	/* NI congestion retains the untouched head until the next completion
@@ -644,6 +674,8 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 		if (stateful) mailbox[RTL_AX_RX_ARM_BARRIER] = 1;
 		if (producer == mailbox[95]) pe_event(mailbox);
 	}
+	if (*(u32 *)(memory + RTL_AX_RX_MGMT_PPDU) || (!owner && !type && (wd & BIT(31))))
+		rx_mgmt_ppdu_track(memory, buffer, wd, !owner);
 	/* The next capture turn may recycle payloads behind this cursor. */
 advance:
 	*(u32 *)(memory + RTL_AX_RX_REORDER_SEARCH) = 0;

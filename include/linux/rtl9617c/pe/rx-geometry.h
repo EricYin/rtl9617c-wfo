@@ -14,6 +14,8 @@
 #define RTL_AX_RX_SLOT_MAP 0x17400
 #define RTL_AX_RX_NI_TAIL 0x17810
 #define RTL_AX_RX_REORDER_SEARCH 0x17820
+/* Per-band pending ARM management PPDU (one byte per band: bit3=valid, bits2:0=ppdu_cnt). */
+#define RTL_AX_RX_MGMT_PPDU 0x17830
 #define RTL_AX_RX_WORK_IDS 0x1a000
 #define RTL_AX_RX_IDLE_IDS 0x1a400
 #define RTL_AX_RX_WORK_WRITE 174
