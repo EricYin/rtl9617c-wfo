@@ -672,6 +672,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 		sync();
 		mailbox[94] = (producer + 1) & 255;
 		if (stateful) mailbox[RTL_AX_RX_ARM_BARRIER] = 1;
+		sync();
 		if (producer == mailbox[95]) pe_event(mailbox);
 	}
 	if (*(u32 *)(memory + RTL_AX_RX_MGMT_PPDU) || (!owner && !type && (wd & BIT(31))))
