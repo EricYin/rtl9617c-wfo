@@ -807,8 +807,11 @@ void pe_probe_halt_all(void)
 	mutex_lock(&pe_lifecycle_lock);
 	mutex_lock(&pe_engine_lock);
 	for (core = 0; core < 2; core++) {
-		if (pe_engines[core])
+		if (pe_engines[core]) {
 			pe_probe_core_stop(pe_engines[core]);
+			pe_engines[core]->configured = false;
+			pe_engine_hw_dirty[core] = false;
+		}
 	}
 	mutex_unlock(&pe_engine_lock);
 	mutex_unlock(&pe_lifecycle_lock);

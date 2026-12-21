@@ -4950,17 +4950,6 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 	return 0;
 }
 
-static int wfo_reboot_notify(struct notifier_block *nb,
-			     unsigned long action, void *data)
-{
-	pe_probe_halt_all();
-	return NOTIFY_DONE;
-}
-
-static struct notifier_block wfo_reboot_nb = {
-	.notifier_call = wfo_reboot_notify,
-};
-
 static const struct rtl9617c_wfo_backend_ops rtl9617c_wfo_ops = {
 	.owner = THIS_MODULE,
 	.abi_version = RTL9617C_WFO_ABI_VERSION,
@@ -4992,21 +4981,37 @@ static const struct rtl9617c_wfo_backend_ops rtl9617c_wfo_ops = {
 #endif
 };
 
+static int wfo_reboot_notify(struct notifier_block *nb,
+			     unsigned long action, void *data)
+{
+	/* Gracefully unbind active radios (pause HAXI DMA, stop PE0/PE1 via
+	 * mailbox, detach NI VP/L3QM, and restore host PCIe rings) before
+	 * asserting PE core reset and before device_shutdown() tears down NI.
+	 */
+	rtl9617c_wfo_unregister_backend(&rtl9617c_wfo_ops);
+	pe_probe_halt_all();
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block wfo_reboot_nb = {
+	.notifier_call = wfo_reboot_notify,
+};
+
 static int __init rtl9617c_wfo_init(void)
 {
 	int ret;
 
-	register_reboot_notifier(&wfo_reboot_nb);
 	ret = rtl9617c_wfo_register_backend(&rtl9617c_wfo_ops);
 	if (ret)
-		unregister_reboot_notifier(&wfo_reboot_nb);
-	return ret;
+		return ret;
+	register_reboot_notifier(&wfo_reboot_nb);
+	return 0;
 }
 
 static void __exit rtl9617c_wfo_exit(void)
 {
-	rtl9617c_wfo_unregister_backend(&rtl9617c_wfo_ops);
 	unregister_reboot_notifier(&wfo_reboot_nb);
+	rtl9617c_wfo_unregister_backend(&rtl9617c_wfo_ops);
 	pe_probe_halt_all();
 }
 
