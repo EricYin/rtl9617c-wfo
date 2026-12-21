@@ -15,6 +15,8 @@
 
 </div>
 
+WFO 可自动学习多路 IPv4 UDP 组播。启用 NI 的 `mcast_hw` 后，PE1 会按订阅终端执行组播转单播。参见[组播卸载配置](docs/multicast.md)。
+
 ---
 
 ## ✨ 核心卖点

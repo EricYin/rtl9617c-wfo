@@ -31,6 +31,7 @@
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <net/dst.h>
+#include <net/net_namespace.h>
 
 #include <linux/rtl9617c-qm-layout.h>
 #include <linux/rtl9617c-wfo.h>
@@ -45,9 +46,14 @@
 #include <linux/rtl9617c/pe_probe.h>
 #include <linux/rtl9617c/pe/amsdu-queue.h>
 #include <linux/rtl9617c/pe/qos.h>
+#include <linux/rtl9617c/pe/multicast.h>
 #include <linux/rtl9617c/pe/rx-geometry.h>
 #include <linux/rtl9617c/pe/traffic-flow.h>
 #include <linux/rtl9617c/pe/tx-ownership.h>
+
+static bool mcast_m2u = true;
+module_param(mcast_m2u, bool, 0444);
+MODULE_PARM_DESC(mcast_m2u, "Allow NI to offload routed multicast to AP stations");
 
 static bool rtw89_pe_enable = true;
 module_param_named(pe_enable, rtw89_pe_enable, bool, 0444);
@@ -238,6 +244,23 @@ struct wfo_pe_ni_info {
 	u32 epp_cursors[8];
 };
 
+struct wfo_mc_channel {
+	struct rtl_ax_mc_tuple key;
+	int bridge;
+	u32 submitted, pressure;
+	unsigned long stalled_since, pressure_until;
+	bool stalled, recent_pressure;
+	u8 ids[RTL_AX_MC_LIMIT];
+	u8 count;
+	bool owned;
+};
+
+struct wfo_mc_retry {
+	struct rtl_ax_mc_tuple key;
+	int bridge;
+	unsigned long until;
+};
+
 struct wfo_pe {
 	struct device *host_dma_dev;
 	struct device *dma_device;
@@ -301,6 +324,13 @@ struct wfo_pe {
 	u8 peer_bssid[RTL9617C_WFO_MAX_MACIDS][ETH_ALEN];
 	struct net_device *peer_netdev[RTL9617C_WFO_MAX_MACIDS];
 	u32 peer_wifi_id[RTL9617C_WFO_MAX_MACIDS];
+	u32 mc_epoch, mc_pressure_fallbacks, mc_stall_fallbacks;
+	struct wfo_mc_channel mc[RTL_AX_MC_CHANNELS];
+	struct wfo_mc_retry mc_retry[RTL_AX_MC_CHANNELS];
+	bool mc_registered;
+	bool mc_ap_peer[RTL9617C_WFO_MAX_MACIDS];
+	bool mc_route_ready[RTL9617C_WFO_MAX_MACIDS];
+	bool mc_key_ready[RTL9617C_WFO_MAX_MACIDS];
 	bool peer_has_key[RTL9617C_WFO_MAX_MACIDS];
 	u8 peer_keyidx[RTL9617C_WFO_MAX_MACIDS];
 	u32 peer_rates[RTL9617C_WFO_MAX_MACIDS];
@@ -1051,6 +1081,25 @@ static void wfo_uplink_arm(struct wfo_pe *pe)
 #endif
 }
 
+static __le32 *wfo_mc_row(struct wfo_pe *pe, unsigned int channel)
+{
+	return (__le32 *)(pe->tx.memory + rtl_ax_mc_row_offset(channel));
+}
+
+/* Leave the reservation with FE until hash teardown. The next refresh
+ * must reject the old association even on MACID reuse.
+ */
+static void wfo_mc_revoke(struct wfo_pe *pe, unsigned int channel)
+{
+	if (pe->tx.memory) {
+		__le32 *row = wfo_mc_row(pe, channel);
+
+		WRITE_ONCE(row[RTL_MC_TOKEN], 0);
+		dma_wmb();
+	}
+	pe->mc[channel].count = 0;
+}
+
 #if IS_ENABLED(CONFIG_RTL9617C_WIFI) && defined(RTL9617C_WIFI_HAS_DMA_RESET)
 static void wfo_dma_pre_reset(void *ctx)
 {
@@ -1058,7 +1107,17 @@ static void wfo_dma_pre_reset(void *ctx)
 	bool was_armed = false;
 
 	mutex_lock(&pe->uplink_lock);
-	pe->dma_resetting = true;
+	WRITE_ONCE(pe->dma_resetting, true);
+	if (pe->tx.memory) {
+		unsigned long flags;
+		unsigned int channel;
+
+		spin_lock_irqsave(&pe->lock, flags);
+		for (channel = 0; channel < RTL_AX_MC_CHANNELS; channel++)
+			if (pe->mc[channel].count)
+				wfo_mc_revoke(pe, channel);
+		spin_unlock_irqrestore(&pe->lock, flags);
+	}
 	pe->uplink_suspended = false;
 	pe->uplink_rearm_pending = false;
 	if (pe->ni_active && pe->uplink_armed && pe->rx.memory) {
@@ -1092,7 +1151,7 @@ static void wfo_dma_post_reset(void *ctx)
 	bool do_rearm = false;
 
 	mutex_lock(&pe->uplink_lock);
-	pe->dma_resetting = false;
+	WRITE_ONCE(pe->dma_resetting, false);
 	if (pe->uplink_suspended && pe->ni_active && pe->rx.memory) {
 		u32 vp_read = rtl9617c_ni_wifi_vp_read(pe->ni_dev, pe->slot) &
 			      RTL_AX_NI_TX_MASK;
@@ -1367,6 +1426,28 @@ static int wfo_tx_context_start(struct wfo_pe *pe)
 
 	pe->tx_command = 0;
 	pe->tx_producer = 0;
+	BUILD_BUG_ON(RTL_AX_TX_PEER_FLOWS + RTL9617C_WFO_MAX_MACIDS * 256 > RTL_AX_MC_TABLE);
+	BUILD_BUG_ON(RTL_AX_MC_CHANNELS & (RTL_AX_MC_CHANNELS - 1));
+	BUILD_BUG_ON(RTL_AX_MC_TABLE + RTL_AX_MC_CHANNELS * RTL_AX_MC_ROW_BYTES > RTL_AX_MC_POOL);
+	BUILD_BUG_ON(RTL_AX_MC_POOL + RTL_AX_MC_SLOTS * RTL_AX_MC_STRIDE > PE_PROBE_TX_BYTES);
+	memset(pe->mc, 0, sizeof(pe->mc));
+	memset(pe->mc_retry, 0, sizeof(pe->mc_retry));
+	memset(wfo_mc_row(pe, 0), 0, RTL_AX_MC_CHANNELS * RTL_AX_MC_ROW_BYTES);
+	pe_tx_mb_write(pe, RTL_AX_MC_BUSY * 4, 0);
+	pe->mc_pressure_fallbacks = 0;
+	pe->mc_stall_fallbacks = 0;
+	pe_tx_mb_write(pe, RTL_AX_MC_RADIO_FULL * 4, 0);
+	pe_tx_mb_write(pe, RTL_AX_MC_TID_FULL * 4, 0);
+	pe_tx_mb_write(pe, RTL_AX_MC_POOL_FULL * 4, 0);
+	pe_tx_mb_write(pe, RTL_AX_MC_PEER_INVALID * 4, 0);
+	pe_tx_mb_write(pe, RTL_AX_MC_PRESSURE * 4, 0);
+	pe_tx_mb_write(pe, RTL_AX_MC_COPIES * 4, 0);
+	pe_tx_mb_write(pe, RTL_AX_MC_SUBMITTED * 4, 0);
+	pe_tx_mb_write(pe, RTL_AX_MC_REVOKED * 4, 0);
+	pe_tx_mb_write(pe, RTL_AX_MC_ENABLE * 4, 0);
+	pe_tx_mb_write(pe, RTL_AX_MC_VERSION * 4, 0);
+	pe_tx_mb_write(pe, RTL_AX_MC_PACKETS * 4, 0);
+	pe_tx_mb_write(pe, RTL_AX_MC_BYTES * 4, 0);
 	pe_tx_mb_write(pe, 0, 0);
 	pe_tx_mb_write(pe, 8, pe->slot ? WFO_PE_SLOT1_BAR : WFO_PE_SLOT0_BAR);
 	pe_tx_mb_write(pe, 12, 0);
@@ -2206,6 +2287,236 @@ static void wfo_ps_work(struct work_struct *work)
 	}
 }
 
+static void wfo_mc_invalidate_locked(struct wfo_pe *pe, unsigned int id)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&pe->lock);
+	for (i = 0; i < RTL_AX_MC_CHANNELS; i++)
+		if (memchr(pe->mc[i].ids, id, pe->mc[i].count))
+			wfo_mc_revoke(pe, i);
+}
+
+static void wfo_mc_invalidate(struct wfo_pe *pe, unsigned int id, bool *ready)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&pe->lock, flags);
+	*ready = false;
+	wfo_mc_invalidate_locked(pe, id);
+	spin_unlock_irqrestore(&pe->lock, flags);
+}
+
+#if IS_ENABLED(CONFIG_RTL9617C_WIFI) && defined(RTL9617C_WIFI_HAS_MCAST) && \
+	RTL9617C_WIFI_HAS_MCAST >= 2
+/* Publish the whole row with a new token. The low bits let PE1 find
+ * the same row when dequeuing a private packet copy.
+ */
+static void wfo_mc_commit(struct wfo_pe *pe, unsigned int channel,
+			  const u8 *ids, unsigned int n)
+{
+	struct wfo_mc_channel *ch = &pe->mc[channel];
+	__le32 *row = wfo_mc_row(pe, channel);
+	unsigned int i;
+	u32 packed = 0;
+
+	for (i = 0; i < n; i++)
+		packed |= (u32)ids[i] << (8 * i);
+	memcpy(ch->ids, ids, n);
+	ch->count = n;
+	ch->owned = true;
+	pe->mc_epoch += RTL_AX_MC_CHANNELS;
+	if (!pe->mc_epoch)
+		pe->mc_epoch = RTL_AX_MC_CHANNELS;
+	WRITE_ONCE(row[RTL_MC_SRC], cpu_to_le32(ch->key.source));
+	WRITE_ONCE(row[RTL_MC_DST], cpu_to_le32(ch->key.group));
+	WRITE_ONCE(row[RTL_MC_PORTS], cpu_to_le32(ch->key.ports));
+	WRITE_ONCE(row[RTL_MC_IDS], cpu_to_le32(packed));
+	dma_wmb();
+	WRITE_ONCE(row[RTL_MC_TOKEN], cpu_to_le32(pe->mc_epoch | channel));
+	dma_wmb();
+	pe_tx_mb_write(pe, RTL_AX_MC_ENABLE * 4, 1);
+	dma_wmb();
+}
+
+static bool wfo_mc_eligible(struct wfo_pe *pe, unsigned int id)
+{
+	return smp_load_acquire(&pe->mc_key_ready[id]) &&
+	       pe->mc_ap_peer[id] && pe->peer_authorized[id] &&
+	       !pe->peer_client[id] && pe->peer_netdev[id] &&
+	       pe->peer_wifi_id[id] && pe->peer_has_key[id] &&
+	       !pe->peer_asleep[id] &&
+	       get_unaligned_le32(pe->tx.memory + 0x11a00 + id * 4);
+}
+
+/* Backoff follows a stream across slot reuse. */
+static bool wfo_mc_backoff(struct wfo_pe *pe, const struct rtl_ax_mc_tuple *key,
+			   int bridge, unsigned long delay)
+{
+	struct wfo_mc_retry *next = &pe->mc_retry[0];
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pe->mc_retry); i++) {
+		struct wfo_mc_retry *r = &pe->mc_retry[i];
+
+		if (!r->bridge || time_after_eq(jiffies, r->until)) {
+			r->bridge = 0;
+			next = r;
+		} else if (r->bridge == bridge && !memcmp(&r->key, key, sizeof(*key))) {
+			return true;
+		} else if (next->bridge && time_before(r->until, next->until)) {
+			next = r;
+		}
+	}
+	if (!delay)
+		return false;
+	next->key = *key;
+	next->bridge = bridge;
+	next->until = jiffies + delay;
+	return true;
+}
+
+/* Called under fe->lock, with RTNL for non-NULL snapshots. Never call
+ * back into FE or take state_lock. Failure withdraws this flow on all
+ * participating radios via the FE rollback path.
+ */
+static int wfo_mc_update(void *ctx, unsigned int channel,
+			 const struct rtl_mc_radio_set *set, bool fe_hit)
+{
+	struct wfo_pe *pe = ctx;
+	struct wfo_mc_channel *ch;
+	struct rtl_ax_mc_tuple key;
+	u8 ids[RTL_AX_MC_LIMIT];
+	unsigned long flags;
+	unsigned int i, id;
+	u32 pressure, submitted;
+	__le32 *row;
+	int ret = -EAGAIN;
+
+	if (channel >= RTL_AX_MC_CHANNELS)
+		return -EINVAL;
+	ch = &pe->mc[channel];
+	spin_lock_irqsave(&pe->lock, flags);
+	if (!set) {
+		if (ch->owned)
+			wfo_mc_revoke(pe, channel);
+		ch->owned = false;
+		ret = 0;
+		goto out;
+	}
+	if (!set->count || set->count > RTL_AX_MC_LIMIT ||
+	    !READ_ONCE(pe->running) || !READ_ONCE(pe->tx_active) ||
+	    !pe->ni_active || READ_ONCE(pe->dma_resetting) ||
+	    pe_tx_mb_read(pe, RTL_AX_MC_VERSION * 4) != RTL_AX_MC_ABI)
+		goto out;
+	key.source = set->key.source;
+	key.group = set->key.group;
+	key.ports = (u32)set->key.sport << 16 | set->key.dport;
+	row = wfo_mc_row(pe, channel);
+	submitted = le32_to_cpu(READ_ONCE(row[RTL_MC_TX]));
+	pressure = le32_to_cpu(READ_ONCE(row[RTL_MC_DROPS]));
+	if (ch->owned) {
+		if (ch->count != set->count || ch->bridge != set->bridge ||
+		    memcmp(&ch->key, &key, sizeof(key)))
+			goto out;
+		/* The hash also serves wired listeners. Tolerate a single
+		 * admission miss while TX is progressing, but fall back on
+		 * repeated pressure or a radio that cannot submit packets.
+		 */
+		if (ch->recent_pressure && time_after_eq(jiffies, ch->pressure_until))
+			ch->recent_pressure = false;
+		if (ch->pressure != pressure) {
+			if (pressure - ch->pressure > 1 || submitted == ch->submitted ||
+			    ch->recent_pressure) {
+				pe->mc_pressure_fallbacks++;
+				wfo_mc_backoff(pe, &key, set->bridge, HZ);
+				goto out;
+			}
+			ch->pressure = pressure;
+			ch->recent_pressure = true;
+			ch->pressure_until = jiffies + HZ;
+		}
+		/* An idle interval is not a stall. Start the timer on the
+		 * first FE hit without progress and require another such hit.
+		 */
+		if (submitted != ch->submitted) {
+			ch->submitted = submitted;
+			ch->stalled = false;
+		} else if (fe_hit && !ch->stalled) {
+			ch->stalled_since = jiffies;
+			ch->stalled = true;
+		} else if (fe_hit && time_after_eq(jiffies, ch->stalled_since + HZ / 2)) {
+			pe->mc_stall_fallbacks++;
+			wfo_mc_backoff(pe, &key, set->bridge, 5 * HZ);
+			goto out;
+		}
+	} else if (wfo_mc_backoff(pe, &key, set->bridge, 0)) {
+		goto out;
+	}
+	for (i = 0; i < set->count; i++) {
+		struct net_device *dev = __dev_get_by_index(&init_net, set->sta[i].ifindex);
+
+		if (!dev)
+			goto out;
+		ids[i] = 0;
+		for (id = 1; id < RTL9617C_WFO_MAX_MACIDS && id <= RTL_AX_MC_PEER_MASK; id++) {
+			if (!smp_load_acquire(&pe->mc_route_ready[id]) ||
+			    pe->peer_netdev[id] != dev ||
+			    !ether_addr_equal(pe->peer_addr[id], set->sta[i].addr))
+				continue;
+			if (ids[i] || !wfo_mc_eligible(pe, id))
+				goto out;
+			ids[i] = id;
+		}
+		if (!ids[i] || memchr(ids, ids[i], i))
+			goto out;
+	}
+	if (ch->owned) {
+		if (memcmp(ch->ids, ids, set->count))
+			goto out;
+	} else {
+		ch->key = key;
+		ch->bridge = set->bridge;
+		ch->pressure = pressure;
+		ch->submitted = submitted;
+		ch->stalled = false;
+		ch->recent_pressure = false;
+		wfo_mc_commit(pe, channel, ids, set->count);
+	}
+	ret = 0;
+out:
+	spin_unlock_irqrestore(&pe->lock, flags);
+	return ret;
+}
+
+static void wfo_mc_register(struct wfo_pe *pe)
+{
+	int ret;
+
+	BUILD_BUG_ON(RTL_MC_STATIONS != RTL_AX_MC_LIMIT);
+	BUILD_BUG_ON(RTL_MC_CHANNELS != RTL_AX_MC_CHANNELS);
+	if (!mcast_m2u || !pe->ni_active || !pe->ni_reset_registered ||
+	    pe_tx_mb_read(pe, RTL_AX_MC_VERSION * 4) != RTL_AX_MC_ABI)
+		return;
+	ret = rtl9617c_ni_mc_register_channels(pe->ni_dev, pe->slot, wfo_mc_update, pe);
+	if (ret)
+		dev_warn(pe->host_dma_dev, "PE multicast registration failed (%d)\n", ret);
+	else
+		WRITE_ONCE(pe->mc_registered, true);
+}
+
+static void wfo_mc_unregister(struct wfo_pe *pe)
+{
+	if (pe->mc_registered) {
+		rtl9617c_ni_mc_unregister_channels(pe->ni_dev, pe->slot, pe);
+		WRITE_ONCE(pe->mc_registered, false);
+	}
+}
+#else
+static inline void wfo_mc_register(struct wfo_pe *pe) {}
+static inline void wfo_mc_unregister(struct wfo_pe *pe) {}
+#endif
+
 static void wfo_route_peer(struct wfo_pe *pe, unsigned int macid, bool add)
 {
 #if IS_ENABLED(CONFIG_RTL9617C_WIFI)
@@ -2215,11 +2526,13 @@ static void wfo_route_peer(struct wfo_pe *pe, unsigned int macid, bool add)
 	if (!pe->ni_dev || !pe->ni_active || !macid ||
 	    macid >= RTL9617C_WFO_MAX_MACIDS)
 		return;
+	wfo_mc_invalidate(pe, macid, &pe->mc_route_ready[macid]);
 	ndev = pe->peer_netdev[macid];
 	if (!ndev)
 		return;
-	rtl9617c_ni_wifi_peer_route(pe->ni_dev, ndev, pe->peer_addr[macid],
-				    destination);
+	if (!rtl9617c_ni_wifi_peer_route(pe->ni_dev, ndev, pe->peer_addr[macid],
+					 destination) && add)
+		smp_store_release(&pe->mc_route_ready[macid], true);
 #endif
 }
 
@@ -2451,6 +2764,9 @@ static void wfo_peer_tables_clear(struct wfo_pe *pe, unsigned int macid)
 {
 	unsigned int i;
 
+	wfo_mc_invalidate(pe, macid, &pe->mc_route_ready[macid]);
+	pe->mc_ap_peer[macid] = false;
+	pe->mc_key_ready[macid] = false;
 	if (pe->tx.memory) {
 		memset(pe->tx.memory + 0x10000 + macid * 8 * 4, 0, 8 * 4);
 		memset(pe->tx.memory + 0xd000 + macid * 32, 0, 32);
@@ -3726,6 +4042,7 @@ static void wfo_key(void *wfo_ctx, u8 macid, u8 keyidx, u8 hw_key_idx, u64 tx_pn
 	    !macid || macid >= RTL9617C_WFO_MAX_MACIDS)
 		return;
 
+	wfo_mc_invalidate(pe, macid, &pe->mc_key_ready[macid]);
 	mutex_lock(&pe->uplink_lock);
 	if (pe->uplink_states) {
 		put_unaligned_le32(0, pe->uplink_states + 0x10000 + macid * 4);
@@ -3752,8 +4069,8 @@ static void wfo_key(void *wfo_ctx, u8 macid, u8 keyidx, u8 hw_key_idx, u64 tx_pn
 		pe->peer_key_word[macid] = peer_key;
 		put_unaligned_le32(w4, pe->tx.memory + 0xd000 + macid * 32 + 16);
 		wfo_write_peer_w5(pe, macid);
-		pe->host_ops->send_h2c_dctl_key_pn(pe->host_ctx, macid, keyidx,
-						   tx_pn);
+		if (!pe->host_ops->send_h2c_dctl_key_pn(pe->host_ctx, macid, keyidx, tx_pn))
+			smp_store_release(&pe->mc_key_ready[macid], true);
 	} else {
 		u32 w4 = ((u32)macid << 24) | BIT(18) |
 			 ((u32)pe->checksum_enabled << 17) |
@@ -3887,6 +4204,8 @@ static void wfo_sta_assoc(void *wfo_ctx,
 	if (!pe || !READ_ONCE(pe->tx_active) || !macid ||
 	    macid >= RTL9617C_WFO_MAX_MACIDS)
 		return;
+	wfo_mc_invalidate(pe, macid, &pe->mc_route_ready[macid]);
+	pe->mc_ap_peer[macid] = associated && caps->iftype == RTL9617C_WFO_IFTYPE_AP;
 	WRITE_ONCE(pe->peer_authorized[macid], associated);
 	if (associated) {
 		struct wfo_pe_traffic_peer *traffic = &pe->traffic[macid];
@@ -4042,6 +4361,8 @@ static void wfo_sta_notify(void *wfo_ctx, u8 macid, bool asleep)
 		return;
 
 	spin_lock_irqsave(&pe->lock, flags);
+	if (asleep)
+		wfo_mc_invalidate_locked(pe, macid);
 	WRITE_ONCE(pe->peer_asleep[macid], asleep);
 	WRITE_ONCE(pe->ps_grant_pending[macid], 0);
 	if (READ_ONCE(pe->tx_active) && pe->tx.memory) {
@@ -4275,6 +4596,8 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	bool rx_dma_safe, tx_dma_safe;
 
 	mutex_lock(&pe->state_lock);
+	/* Withdraw the FE hash before pausing either radio queue. */
+	wfo_mc_unregister(pe);
 	pe->host_ops->quiesce_irq_napi(pe->host_ctx);
 
 	WRITE_ONCE(pe->attached, false);
@@ -4424,6 +4747,9 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	memset(pe->peer_bssid, 0, sizeof(pe->peer_bssid));
 	memset(pe->peer_netdev, 0, sizeof(pe->peer_netdev));
 	memset(pe->peer_wifi_id, 0, sizeof(pe->peer_wifi_id));
+	memset(pe->mc_ap_peer, 0, sizeof(pe->mc_ap_peer));
+	memset(pe->mc_route_ready, 0, sizeof(pe->mc_route_ready));
+	memset(pe->mc_key_ready, 0, sizeof(pe->mc_key_ready));
 	memset(pe->peer_has_key, 0, sizeof(pe->peer_has_key));
 	memset(pe->peer_keyidx, 0, sizeof(pe->peer_keyidx));
 	memset(pe->peer_authorized, 0, sizeof(pe->peer_authorized));
@@ -4606,6 +4932,7 @@ static void wfo_free_radio(void *wfo_ctx)
 	if (READ_ONCE(pe->attached)) {
 		wfo_cleanup(pe, true, true);
 	} else {
+		wfo_mc_unregister(pe);
 		pe_probe_quiesce_for_free(&pe->rx);
 		pe_probe_quiesce_for_free(&pe->tx);
 	}
@@ -4726,6 +5053,7 @@ static int wfo_attach(void *wfo_ctx)
 
 	wfo_tx_open(pe);
 	wfo_rx_open(pe);
+	wfo_mc_register(pe);
 	wfo_pe_wake(pe);
 	schedule_delayed_work(&pe->traffic_work, HZ);
 
@@ -4829,6 +5157,49 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 	if (pe->tx.memory) {
 		u32 rpq_trace = get_unaligned_le32(pe->tx.memory +
 						   RTL_AX_RPQ_FAULT_TRACE);
+		unsigned int channel;
+
+		seq_printf(m, "pe1_mcast: requested=%u abi=%u registered=%u packets=%u bytes=%u submitted=%u revoked=%u slot=%u\n",
+			   mcast_m2u, pe_tx_mb_read(pe, RTL_AX_MC_VERSION * 4),
+			   READ_ONCE(pe->mc_registered), pe_tx_mb_read(pe, RTL_AX_MC_PACKETS * 4),
+			   pe_tx_mb_read(pe, RTL_AX_MC_BYTES * 4),
+			   pe_tx_mb_read(pe, RTL_AX_MC_SUBMITTED * 4),
+			   pe_tx_mb_read(pe, RTL_AX_MC_REVOKED * 4), pe->slot);
+		seq_printf(m, "pe1_mcast_pool: busy=%u pressure=%u copies=%u\n",
+			   hweight32(pe_tx_mb_read(pe, RTL_AX_MC_BUSY * 4)),
+			   pe_tx_mb_read(pe, RTL_AX_MC_PRESSURE * 4),
+			   pe_tx_mb_read(pe, RTL_AX_MC_COPIES * 4));
+		seq_printf(m, "pe1_mcast_pressure: radio_full=%u tid_full=%u pool_full=%u peer_invalid=%u pressure_fallbacks=%u stall_fallbacks=%u\n",
+			   pe_tx_mb_read(pe, RTL_AX_MC_RADIO_FULL * 4),
+			   pe_tx_mb_read(pe, RTL_AX_MC_TID_FULL * 4),
+			   pe_tx_mb_read(pe, RTL_AX_MC_POOL_FULL * 4),
+			   pe_tx_mb_read(pe, RTL_AX_MC_PEER_INVALID * 4),
+			   READ_ONCE(pe->mc_pressure_fallbacks),
+			   READ_ONCE(pe->mc_stall_fallbacks));
+		for (channel = 0; channel < RTL_AX_MC_CHANNELS; channel++) {
+			__le32 *row = wfo_mc_row(pe, channel);
+			u32 token = le32_to_cpu(READ_ONCE(row[RTL_MC_TOKEN]));
+			u32 ports, ids, rx, tx, drops;
+			__be32 src, dst;
+
+			if (!token)
+				continue;
+			dma_rmb();
+			src = htonl(le32_to_cpu(READ_ONCE(row[RTL_MC_SRC])));
+			dst = htonl(le32_to_cpu(READ_ONCE(row[RTL_MC_DST])));
+			ports = le32_to_cpu(READ_ONCE(row[RTL_MC_PORTS]));
+			ids = le32_to_cpu(READ_ONCE(row[RTL_MC_IDS]));
+			rx = le32_to_cpu(READ_ONCE(row[RTL_MC_RX]));
+			tx = le32_to_cpu(READ_ONCE(row[RTL_MC_TX]));
+			drops = le32_to_cpu(READ_ONCE(row[RTL_MC_DROPS]));
+			dma_rmb();
+			if (token != le32_to_cpu(READ_ONCE(row[RTL_MC_TOKEN])))
+				continue;
+			seq_printf(m, "pe1_mcast_channel: channel=%u generation=%u src=%pI4:%u dst=%pI4:%u macids=%u,%u,%u,%u rx=%u tx=%u drops=%u\n",
+				   channel, token / RTL_AX_MC_CHANNELS, &src, ports >> 16,
+				   &dst, ports & 65535, ids & 255, (ids >> 8) & 255,
+				   (ids >> 16) & 255, ids >> 24, rx, tx, drops);
+		}
 
 		seq_printf(m, "pe1_tx_mb: magic=%08x cmd=%u ack=%u prod=%u cons=%u ni_en=%u ni_sent=%u ni_rec=%u ni_pend=%u fwd=%u/%u rpq=%u/%u\n",
 			   pe_tx_mb_read(pe, 0), pe_tx_mb_read(pe, 12),

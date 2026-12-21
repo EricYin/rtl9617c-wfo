@@ -21,6 +21,7 @@ struct packed_word { u32 value; } __attribute__((packed));
 #define PE_CTRL_UTIL_PERMILLE 154U
 /* NI queue metadata and private request lengths: lower16 bits are bytes. */
 #define NI_PREFIX_READY BIT(24)
+#define NI_M2U BIT(25)
 #include "rx-geometry.h"
 #define get_unaligned_le32(p) (((const struct packed_word *)(p))->value)
 #include "physts.h"
@@ -29,6 +30,7 @@ struct packed_word { u32 value; } __attribute__((packed));
 #include "traffic-flow.h"
 #include "amsdu-queue.h"
 #include "qos.h"
+#include "multicast.h"
 #include <linux/rtl9617c-qm-layout.h>
 
 static const u32 txbd_indices[] = { 0x1058, 0x105c, 0x1060, 0x1064, 0x1078, 0x107c };
@@ -369,8 +371,12 @@ static u32 ni_build_payload(volatile u32 *mailbox, u8 *memory,
 	if (!(ap0 | (ap1 & 65535))) { ap0 = mailbox[16]; ap1 = mailbox[17]; }
 	u32 amsdu = !!(flags & BIT(21)), client = !!(flags & BIT(23));
 	const u32 *bssid = (const void *)(memory + 0xe400 + macid * 8);
-	u32 ra0 = client ? bssid[0] : da0;
-	u32 ra1 = client ? bssid[1] & 65535 : addresses & 65535;
+	/* AP M2U changes only the 802.11 receiver. Keep FromDS, the
+	 * original source in Address 3 and the multicast IP payload.
+	 */
+	u32 peer_ra = client || (request[9] & NI_M2U);
+	u32 ra0 = peer_ra ? bssid[0] : da0;
+	u32 ra1 = peer_ra ? bssid[1] & 65535 : addresses & 65535;
 	u32 addr30 = client ? (amsdu ? ra0 : da0) : (amsdu ? ap0 : addresses >> 16 | sa << 16);
 	u32 addr31 = client ? (amsdu ? ra1 : addresses & 65535) : (amsdu ? ap1 & 65535 : sa >> 16);
 	u32 header_words[9];
@@ -642,7 +648,24 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 }
 
 #ifdef PE_UPLINK
-static void __attribute__((section(".rxq"), noinline)) pe_tx_publish(volatile u32 *mailbox, u32 budget, u32 requests[16][32])
+/* A selected NI request may wait on PCIe credits after disassociation.
+ * Undo the AC admission and recycle its existing owner without a WP tag.
+ * Return false while an earlier discard is still awaiting EQ credit.
+ */
+static u32 __attribute__((noinline, minsize)) ni_mc_revoke(
+	volatile u32 *mailbox, u8 *memory, const u32 *request)
+{
+	u32 id = request[0] - RTL_AX_NI_ID_BASE;
+	u32 ac = ((request[4] >> 24) & RTL_AX_MC_PEER_MASK) * 4 + (request[1] & 7);
+
+	if (mailbox[47]) return 0;
+	(*(u32 *)(memory + RTL_AX_TX_NI_AC_PENDING + ac * 4))--;
+	mailbox[47] = id + 1;
+	mailbox[RTL_AX_MC_REVOKED]++;
+	return 1;
+}
+
+static void __attribute__((section(".rxq"), noinline, minsize)) pe_tx_publish(volatile u32 *mailbox, u32 budget, u32 requests[16][32])
 {
 	u32 read = mailbox[RTL_AX_TX_PUBLISH_READ], write = mailbox[RTL_AX_TX_PUBLISH_WRITE];
 	u32 mask = 0, producers[6], checked = 0, room[6];
@@ -661,7 +684,17 @@ static void __attribute__((section(".rxq"), noinline)) pe_tx_publish(volatile u3
 			room[ring] = (hardware - producer - 1) & RTL_AX_TX_MASK;
 			checked |= BIT(ring);
 		}
+		u32 m2u = rtl_ax_tx_id_is_ni(request[0]) && (request[9] & NI_M2U);
+		if (m2u && (!rtl_ax_mc_current(memory, request[10]) || mailbox[78])) {
+			if (!ni_mc_revoke(mailbox, memory, request)) break;
+			read = (read + 1) & 15;
+			continue;
+		}
 		if (!room[ring] || !pe_wp_available(memory, ring)) break;
+		if (m2u) {
+			rtl_ax_mc_row(memory, request[10])[RTL_MC_TX]++;
+			mailbox[RTL_AX_MC_SUBMITTED]++;
+		}
 		room[ring]--;
 		pe_build_tx(mailbox, memory, request, &next);
 		producers[ring] = next; mask |= BIT(ring);
@@ -727,20 +760,27 @@ static void __attribute__((section(".rxq"), noinline)) ni_recycle(volatile u32 *
 		sync();
 		u32 id = dropped ? dropped - 1 : *(u32 *)(memory + RTL_AX_NI_COMPLETIONS + consumer * 4);
 		u32 buffer = owners[id * 2], returned = 0;
-		/* PE1 alone pushes to this EQ. Carry unused credit across this
-		 * call's MPDUs; every accepted PUSH consumes one sampled BID. */
-		if (!credit)
+		/* PE-private copies must never be pushed into the NI EQ.
+		 * They are always single-frame chains, including on revocation.
+		 */
+		u32 offset = buffer - (((u32)memory & 0x1fffffffU) + RTL_AX_MC_POOL);
+		if (offset < RTL_AX_MC_SLOTS * RTL_AX_MC_STRIDE) {
+			mailbox[RTL_AX_MC_BUSY] &= ~BIT(offset / RTL_AX_MC_STRIDE);
+			buffer = 0;
+			returned = 1;
+		} else if (!credit) {
 			credit = ni[(0x6328 + eq * 4) / 4] & 0x3fff;
+		}
 		/* A WP owns one completed MPDU. Account its BID chain together,
 		 * retaining the unreturned suffix when either hardware credit stalls. */
-		do {
+		while (buffer) {
 			if (!credit || !(push[0] & BIT(31))) break;
 			/* The owner acquire or preceding PUSH fence orders this link. */
 			u32 next = *(u32 *)uncached(buffer);
 			push[1] = buffer | eq;
 			buffer = next; returned++; credit--;
 			sync();
-		} while (buffer);
+		}
 		if (!returned) break;
 		owners[id * 2] = buffer;
 		recycled += returned;
@@ -762,12 +802,13 @@ static void __attribute__((section(".rxq"), noinline)) ni_recycle(volatile u32 *
 		owners[id * 2 + 1] = 0;
 		released++;
 		if (dropped) mailbox[47] = 0;
-		else {
-			pe_wp_release(memory, *(u32 *)(pe_cached(memory) + RTL_AX_NI_COOKIES + id * 4));
+		if (id != RTL_AX_NI_DISCARD) {
+			if (!dropped)
+				pe_wp_release(memory, *(u32 *)(pe_cached(memory) + RTL_AX_NI_COOKIES + id * 4));
 			u32 *state = (void *)(memory + RTL_AX_TX_OWNER_STATE);
 			((u16 *)(pe_cached(memory) + RTL_AX_NI_FREE))[state[1] & (RTL_AX_NI_REQUESTS - 1)] = id;
 			state[1]++;
-			mailbox[46] = (consumer + 1) & RTL_AX_NI_COMPLETION_MASK;
+			if (!dropped) mailbox[46] = (consumer + 1) & RTL_AX_NI_COMPLETION_MASK;
 		}
 	}
 	/* PE1 alone selects/recycles WPs; flush totals before selection resumes. */
@@ -955,13 +996,20 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 		if (!mailbox[0]) {
 			for (u32 i = 48; i < 62; i++) mailbox[i] = control[i];
 			mailbox[60] = control[60];
+			if (PE_TX_CORE)
+				mailbox[RTL_AX_MC_VERSION] = RTL_AX_MC_ABI;
 			sync(); mailbox[0] = 0x50455744;
 		}
 		u32 command = mailbox[3];
 #ifdef PE_UPLINK
 		/* PE1 finishes its selected MPDUs before acknowledging a pause. */
 		if (PE_TX_CORE && !(command & 1) && command != commands[slot]) {
+			/* Revoked staged frames use the same single discard slot as
+			 * admission drops. Service it even while draining for pause.
+			 */
+			if (mailbox[47]) ni_recycle(mailbox, memory);
 			pe_tx_publish(mailbox, 16, local.tx_requests[slot]);
+			if (mailbox[47]) goto next_slot;
 			if (mailbox[RTL_AX_TX_PUBLISH_READ] != mailbox[RTL_AX_TX_PUBLISH_WRITE]) goto next_slot;
 			staged_arm[slot] = 0;
 		}

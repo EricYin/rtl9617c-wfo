@@ -15,6 +15,8 @@
 
 </div>
 
+WFO learns routed IPv4 UDP multicast streams and sends unicast frames to subscribed AP stations when NI multicast offload is enabled. See [multicast configuration in Chinese](docs/multicast.md).
+
 ---
 
 ## ✨ Key Highlights
