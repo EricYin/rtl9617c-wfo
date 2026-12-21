@@ -960,7 +960,7 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 		u32 command = mailbox[3];
 #ifdef PE_UPLINK
 		/* PE1 finishes its selected MPDUs before acknowledging a pause. */
-		if (!mailbox[80] && !(command & 1) && command != commands[slot]) {
+		if (PE_TX_CORE && !(command & 1) && command != commands[slot]) {
 			pe_tx_publish(mailbox, 16, local.tx_requests[slot]);
 			if (mailbox[RTL_AX_TX_PUBLISH_READ] != mailbox[RTL_AX_TX_PUBLISH_WRITE]) goto next_slot;
 			staged_arm[slot] = 0;
@@ -969,7 +969,7 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 		if (command != commands[slot]) {
 			pe_cache_flush();
 #ifdef PE_UPLINK
-			if ((command & 1) && mailbox[80]) {
+			if (!PE_TX_CORE && (command & 1) && mailbox[80]) {
 				sync();
 				const u32 *addresses = uncached(mailbox[80]);
 				for (u32 id = 0; id < RTL_AX_RX_BUFFERS; id++)
@@ -999,7 +999,7 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 			goto next_slot;
 		}
 #ifdef PE_UPLINK
-		if (mailbox[80]) {
+		if (!PE_TX_CORE) {
 			did_work = pe0_service_slot(mailbox, memory, local.rx_addresses[slot],
 						    &rx_poll[slot], &win_busy, &sample_now, &have_now);
 			goto next_slot;

@@ -4,7 +4,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=rtl9617c-wfo
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=11
+PKG_RELEASE:=12
 PKG_LICENSE:=GPL-2.0-only
 PKG_BUILD_DEPENDS:=mac80211
 
@@ -19,7 +19,7 @@ endef
 
 define Package/rtl9617c-wfo-firmware/description
   Bare-metal MIPS32 Packet Engine (PE0/PE1) radio offload firmware
-  (rtl9617c/pe-radio.bin), compiled strictly from source during package
+  (rtl9617c/pe-radio-{rx,tx}.bin), compiled strictly from source during package
   build with clang/lld and validated for Taroko ISA compatibility.
 endef
 
@@ -54,7 +54,8 @@ endef
 
 define Package/rtl9617c-wfo-firmware/install
 	$(INSTALL_DIR) $(1)/lib/firmware/rtl9617c
-	$(INSTALL_DATA) $(PKG_BUILD_DIR)/firmware/pe-radio.bin $(1)/lib/firmware/rtl9617c/pe-radio.bin
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/firmware/pe-radio-rx.bin $(1)/lib/firmware/rtl9617c/pe-radio-rx.bin
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/firmware/pe-radio-tx.bin $(1)/lib/firmware/rtl9617c/pe-radio-tx.bin
 endef
 
 $(eval $(call BuildPackage,rtl9617c-wfo-firmware))

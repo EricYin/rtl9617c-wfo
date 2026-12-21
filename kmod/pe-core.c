@@ -7,10 +7,14 @@
 #include <linux/export.h>
 #include <linux/firmware.h>
 #include <linux/mfd/syscon.h>
+#include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/rtl9617c/pe_probe.h>
 
-#define RTL9617C_PE_RADIO_FW		"rtl9617c/pe-radio.bin"
+#define RTL9617C_PE_RX_FW		"rtl9617c/pe-radio-rx.bin"
+#define RTL9617C_PE_TX_FW		"rtl9617c/pe-radio-tx.bin"
+MODULE_FIRMWARE(RTL9617C_PE_RX_FW);
+MODULE_FIRMWARE(RTL9617C_PE_TX_FW);
 #define RTL9617C_PE_FW_MIN_BYTES	0x388U
 #define RTL9617C_PE_FW_MAX_BYTES	0x8000U
 
@@ -610,6 +614,7 @@ int pe_probe_start(struct pe_probe *pe)
 {
 	struct pe_probe *pe_engine;
 	const struct firmware *fw = NULL;
+	const char *image;
 	const u32 *program;
 	u8 *control;
 	u32 address, status, generation;
@@ -626,11 +631,12 @@ int pe_probe_start(struct pe_probe *pe)
 	}
 
 	if (!pe_engine->configured) {
-		ret = request_firmware(&fw, RTL9617C_PE_RADIO_FW,
+		image = pe->core ? RTL9617C_PE_TX_FW : RTL9617C_PE_RX_FW;
+		ret = request_firmware(&fw, image,
 				       &pe_engine->device->dev);
 		if (ret) {
 			pr_err("rtl9617c-pe-radio: failed to load %s: %d\n",
-			       RTL9617C_PE_RADIO_FW, ret);
+			       image, ret);
 			goto unlock;
 		}
 		if (fw->size < RTL9617C_PE_FW_MIN_BYTES || (fw->size & 3) ||
@@ -694,7 +700,7 @@ int pe_probe_start(struct pe_probe *pe)
 			goto unlock;
 		}
 		pr_info("rtl9617c-pe-radio: PE%u booted (%s, magic=%08x, dma=%pad)\n",
-			pe->core, RTL9617C_PE_RADIO_FW, status, &pe_engine->dma);
+			pe->core, image, status, &pe_engine->dma);
 	}
 
 	control = pe_engine->memory + PE_PROBE_MAILBOX;

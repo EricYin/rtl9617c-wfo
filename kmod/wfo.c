@@ -459,7 +459,7 @@ static inline void wfo_sync_host_state(struct wfo_pe *pe)
 					READ_ONCE(pe->rx_owned));
 }
 
-/* Byte-offset mailbox accessors matching pe-radio.bin layout */
+/* Byte-offset mailbox accessors shared by the RX and TX images */
 static inline u8 *pe_tx_mb(struct wfo_pe *pe)
 {
 	return (u8 *)pe->tx.memory + PE_PROBE_MAILBOX;

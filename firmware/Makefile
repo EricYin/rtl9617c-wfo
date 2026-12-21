@@ -11,21 +11,23 @@ LLVM_VER := $(shell for v in 18 19 20 21 17; do \
 CLANG        ?= $(shell command -v clang$(LLVM_VER) 2>/dev/null || command -v clang 2>/dev/null)
 LLD          ?= $(shell command -v ld.lld$(LLVM_VER) 2>/dev/null || command -v ld.lld 2>/dev/null)
 LLVM_OBJCOPY ?= $(shell command -v llvm-objcopy$(LLVM_VER) 2>/dev/null || command -v llvm-objcopy 2>/dev/null)
-PYTHON3      ?= $(shell command -v python3)
+PYTHON3      ?= python3
 
 ifeq ($(CLANG),)
-$(error clang is required to compile rtl9617c pe-radio.bin from source)
+$(error clang is required to compile RTL9617C PE firmware)
 endif
 ifeq ($(LLD),)
-$(error ld.lld is required to link rtl9617c pe-radio.bin from source)
+$(error ld.lld is required to link RTL9617C PE firmware)
 endif
 ifeq ($(LLVM_OBJCOPY),)
-$(error llvm-objcopy is required to build rtl9617c pe-radio.bin from source)
+$(error llvm-objcopy is required to build RTL9617C PE firmware)
 endif
 
 PE_INC := ../include/linux/rtl9617c/pe
 SHARED_INC := ../include
-KERN_INC_OPT := $(if $(wildcard $(LINUX_DIR)/include/linux/rtl9617c-qm-layout.h),-I$(LINUX_DIR)/include,)
+KERN_LAYOUT := $(if $(LINUX_DIR),$(wildcard $(LINUX_DIR)/include/linux/rtl9617c-qm-layout.h))
+QM_LAYOUT := $(or $(KERN_LAYOUT),$(SHARED_INC)/linux/rtl9617c-qm-layout.h)
+KERN_INC_OPT := $(if $(KERN_LAYOUT),-I$(LINUX_DIR)/include,)
 
 CFLAGS := --target=mipsel-none-elf -march=mips32 -msoft-float \
           -mno-abicalls -fno-pic -G0 -mno-check-zero-division \
@@ -38,29 +40,33 @@ CFLAGS := --target=mipsel-none-elf -march=mips32 -msoft-float \
 ASFLAGS := --target=mipsel-none-elf -march=mips32 -msoft-float \
            -mno-abicalls -fno-pic -G0
 
-TARGET_BIN := pe-radio.bin
-TARGET_ELF := pe-radio.elf
+# The two cores have independent 32 KiB windows. Specialize the service
+# loop so clang can omit the other core's datapath from each image.
+IMAGES := pe-radio-rx pe-radio-tx
+.DELETE_ON_ERROR:
 
-all: $(TARGET_BIN)
+all: $(addsuffix .bin,$(IMAGES))
 
-pe-entry.o: rtl9617c-radio-wd-entry.S
+pe-entry.o: rtl9617c-radio-wd-entry.S Makefile
 	$(CLANG) $(ASFLAGS) -c $< -o $@
 
-pe-wd.o: rtl9617c-radio-wd.c rtl9617c-radio-downlink.h rtl9617c-radio-uplink.h \
+pe-radio-rx.o: override PE_TX_CORE := 0
+pe-radio-tx.o: override PE_TX_CORE := 1
+$(addsuffix .o,$(IMAGES)): rtl9617c-radio-wd.c rtl9617c-radio-downlink.h rtl9617c-radio-uplink.h \
          $(PE_INC)/rx-geometry.h $(PE_INC)/physts.h $(PE_INC)/tx-ownership.h \
-         $(PE_INC)/traffic-flow.h $(PE_INC)/amsdu-queue.h $(PE_INC)/qos.h
-	$(CLANG) $(CFLAGS) -c $< -o $@
+         $(PE_INC)/traffic-flow.h $(PE_INC)/amsdu-queue.h $(PE_INC)/qos.h $(QM_LAYOUT) Makefile
+	$(CLANG) $(CFLAGS) -DPE_TX_CORE=$(PE_TX_CORE) -c $< -o $@
 
-$(TARGET_ELF): pe-entry.o pe-wd.o rtl9617c-radio-wd.ld
-	$(LLD) -m elf32ltsmip -T rtl9617c-radio-wd.ld pe-entry.o pe-wd.o -o $@
+$(addsuffix .elf,$(IMAGES)): %.elf: pe-entry.o %.o rtl9617c-radio-wd.ld
+	$(LLD) -m elf32ltsmip -T rtl9617c-radio-wd.ld pe-entry.o $*.o -o $@
 
-$(TARGET_BIN): $(TARGET_ELF) check_pe_isa.py
+$(addsuffix .bin,$(IMAGES)): %.bin: %.elf check_pe_isa.py
 	$(PYTHON3) check_pe_isa.py $<
 	$(LLVM_OBJCOPY) -O binary $< $@
-	@sz=$$(stat -c%s $@); echo "Built $@ ($${sz} bytes, max 32768 IMEM)"; \
-		test "$${sz}" -gt 0 -a "$${sz}" -le 32768 -a $$((sz % 4)) -eq 0
+	@sz=$$(stat -c%s $@); echo "Built $@ ($$sz bytes, max 32768 IMEM)"; \
+		test "$$sz" -gt 0 -a "$$sz" -le 32768 -a $$((sz % 4)) -eq 0
 
 clean:
-	rm -f pe-entry.o pe-wd.o $(TARGET_ELF) $(TARGET_BIN)
+	rm -f pe-entry.o pe-wd.o pe-radio.elf pe-radio.bin $(foreach ext,o elf bin,$(addsuffix .$(ext),$(IMAGES)))
 
 .PHONY: all clean
