@@ -248,7 +248,7 @@ struct wfo_mc_channel {
 	struct rtl_ax_mc_tuple key;
 	int bridge;
 	u32 submitted, pressure;
-	unsigned long stalled_since, pressure_until;
+	unsigned long stalled_since, last_hit, pressure_until;
 	bool stalled, recent_pressure;
 	u8 ids[RTL_AX_MC_LIMIT];
 	u8 count;
@@ -1428,6 +1428,9 @@ static int wfo_tx_context_start(struct wfo_pe *pe)
 	pe->tx_producer = 0;
 	BUILD_BUG_ON(RTL_AX_TX_PEER_FLOWS + RTL9617C_WFO_MAX_MACIDS * 256 > RTL_AX_MC_TABLE);
 	BUILD_BUG_ON(RTL_AX_MC_CHANNELS & (RTL_AX_MC_CHANNELS - 1));
+	BUILD_BUG_ON(RTL_AX_MC_LIMIT > sizeof(u32));
+	BUILD_BUG_ON(RTL_AX_MC_SLOTS > 32);
+	BUILD_BUG_ON(RTL_QM_BUFFER_BYTES > RTL_AX_MC_STRIDE);
 	BUILD_BUG_ON(RTL_AX_MC_TABLE + RTL_AX_MC_CHANNELS * RTL_AX_MC_ROW_BYTES > RTL_AX_MC_POOL);
 	BUILD_BUG_ON(RTL_AX_MC_POOL + RTL_AX_MC_SLOTS * RTL_AX_MC_STRIDE > PE_PROBE_TX_BYTES);
 	memset(pe->mc, 0, sizeof(pe->mc));
@@ -2310,7 +2313,7 @@ static void wfo_mc_invalidate(struct wfo_pe *pe, unsigned int id, bool *ready)
 #if IS_ENABLED(CONFIG_RTL9617C_WIFI) && defined(RTL9617C_WIFI_HAS_MCAST) && \
 	RTL9617C_WIFI_HAS_MCAST >= 2
 /* Publish the whole row with a new token. The low bits let PE1 find
- * the same row when dequeuing a private packet copy.
+ * the same row when dequeuing an original frame or private copy.
  */
 static void wfo_mc_commit(struct wfo_pe *pe, unsigned int channel,
 			  const u8 *ids, unsigned int n)
@@ -2436,19 +2439,25 @@ static int wfo_mc_update(void *ctx, unsigned int channel,
 			ch->recent_pressure = true;
 			ch->pressure_until = jiffies + HZ;
 		}
-		/* An idle interval is not a stall. Start the timer on the
-		 * first FE hit without progress and require another such hit.
+		/* Work also runs on membership events. A single empty poll
+		 * need not end a busy period, but hits separated by a full
+		 * timeout must never be combined into one stalled interval.
 		 */
 		if (submitted != ch->submitted) {
 			ch->submitted = submitted;
 			ch->stalled = false;
-		} else if (fe_hit && !ch->stalled) {
-			ch->stalled_since = jiffies;
-			ch->stalled = true;
-		} else if (fe_hit && time_after_eq(jiffies, ch->stalled_since + HZ / 2)) {
-			pe->mc_stall_fallbacks++;
-			wfo_mc_backoff(pe, &key, set->bridge, 5 * HZ);
-			goto out;
+		} else if (fe_hit) {
+			unsigned long now = jiffies;
+
+			if (!ch->stalled || time_after_eq(now, ch->last_hit + HZ / 2)) {
+				ch->stalled_since = now;
+				ch->stalled = true;
+			} else if (time_after_eq(now, ch->stalled_since + HZ / 2)) {
+				pe->mc_stall_fallbacks++;
+				wfo_mc_backoff(pe, &key, set->bridge, 5 * HZ);
+				goto out;
+			}
+			ch->last_hit = now;
 		}
 	} else if (wfo_mc_backoff(pe, &key, set->bridge, 0)) {
 		goto out;
