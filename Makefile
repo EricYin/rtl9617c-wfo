@@ -14,7 +14,7 @@ define Package/rtl9617c-wfo-firmware
   SECTION:=firmware
   CATEGORY:=Firmware
   TITLE:=Realtek Taurus (RTL9617C/9615C/9607DM) Taroko MIPS32 PE Wi-Fi offload firmware
-  DEPENDS:=@TARGET_rtl9617c
+  DEPENDS:=@(TARGET_taurus||TARGET_rtl9617c)
 endef
 
 define Package/rtl9617c-wfo-firmware/description
@@ -26,7 +26,7 @@ endef
 define KernelPackage/rtl9617c-wfo
   SUBMENU:=Wireless Drivers
   TITLE:=Realtek Taurus (RTL9617C/9615C/9607DM) Packet Engine WFO accelerator for rtw89
-  DEPENDS:=@TARGET_rtl9617c +kmod-rtw89 +rtl9617c-wfo-firmware
+  DEPENDS:=@(TARGET_taurus||TARGET_rtl9617c) +kmod-rtw89 +rtl9617c-wfo-firmware
   FILES:=$(PKG_BUILD_DIR)/kmod/rtl9617c-wfo.ko
   AUTOLOAD:=$(call AutoLoad,61,rtl9617c-wfo)
   KCONFIG:=
