@@ -13,7 +13,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/rtl9617c-wfo-firmware
   SECTION:=firmware
   CATEGORY:=Firmware
-  TITLE:=RTL9617C Taroko MIPS32 PE Wi-Fi offload firmware
+  TITLE:=Realtek Taurus (RTL9617C/9615C/9607DM) Taroko MIPS32 PE Wi-Fi offload firmware
   DEPENDS:=@TARGET_rtl9617c
 endef
 
@@ -25,7 +25,7 @@ endef
 
 define KernelPackage/rtl9617c-wfo
   SUBMENU:=Wireless Drivers
-  TITLE:=Realtek RTL9617C Packet Engine WFO accelerator for rtw89
+  TITLE:=Realtek Taurus (RTL9617C/9615C/9607DM) Packet Engine WFO accelerator for rtw89
   DEPENDS:=@TARGET_rtl9617c +kmod-rtw89 +rtl9617c-wfo-firmware
   FILES:=$(PKG_BUILD_DIR)/kmod/rtl9617c-wfo.ko
   AUTOLOAD:=$(call AutoLoad,61,rtl9617c-wfo)
@@ -34,7 +34,7 @@ endef
 
 define KernelPackage/rtl9617c-wfo/description
   Standalone Wi-Fi Hardware Offload (WFO) accelerator for Realtek
-  RTL8852CE / RTL8192XBE radios on RTL9617C SoCs. Attaches dynamically to
+  RTL8852CE / RTL8192XBE radios on Realtek Taurus (RTL9617C/9615C/9607DM) SoCs. Attaches dynamically to
   rtw89 via a pure Linux kernel ABI without leaking mac80211/backports
   structs, supporting full multi-SSID hardware uplink and downlink offload.
 endef
