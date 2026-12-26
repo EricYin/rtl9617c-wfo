@@ -4470,13 +4470,13 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 			}
 			if (pe->edca_be_valid)
 				wfo_write32(pe, WFO_PE_EDCA_BE_REG, pe->edca_be_saved);
+			pe->host_ops->wake_queues(pe->host_ctx);
 		} else {
 			dev_err(pe->host_dma_dev,
 				"wfo radio%u PE still active (rx=%d tx=%d); skipping host PCIe DMA resume to avoid concurrent ring corruption\n",
 				pe->slot, rx_stop_err, tx_stop_err);
 		}
 	}
-	pe->host_ops->wake_queues(pe->host_ctx);
 	mutex_unlock(&pe->state_lock);
 }
 
