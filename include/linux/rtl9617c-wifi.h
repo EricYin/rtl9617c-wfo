@@ -7,6 +7,7 @@
 
 #define RTL9617C_WIFI_EPP_SHIFT		15
 #define RTL9617C_WIFI_EPP_BYTES		(1U << RTL9617C_WIFI_EPP_SHIFT)
+#define RTL9617C_WIFI_HAS_RECLAIM_CHAINS 1
 
 struct rtl9617c_ni_wifi_endpoint {
 	struct net_device *netdev;
@@ -44,6 +45,10 @@ int rtl9617c_ni_wifi_lookup(struct device *dev, struct sk_buff *skb,
 int rtl9617c_ni_wifi_radio_attach(struct device *dev, unsigned int slot,
 				  struct rtl9617c_wifi_radio_info *info);
 void rtl9617c_ni_wifi_radio_detach(struct device *dev, unsigned int slot);
+unsigned int rtl9617c_ni_wifi_radio_reclaim_chains(struct device *dev,
+						   unsigned int slot,
+						   const u32 *heads,
+						   unsigned int count);
 u32 rtl9617c_ni_wifi_vp_read(struct device *dev, unsigned int slot);
 
 #if IS_ENABLED(CONFIG_RTL9617C_WIFI)

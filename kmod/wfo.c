@@ -395,6 +395,7 @@ struct wfo_pe {
 	unsigned int tx_producer_ring[6];
 	bool tx_queues_stopped;
 	bool tx_paused;
+	bool tx_clean_paused;
 	bool tx_credit_wake;
 	struct delayed_work credit_poll;
 	atomic_t txq_schedule;
@@ -2306,7 +2307,73 @@ static int wfo_ni_prepare(struct wfo_pe *pe)
 #endif
 }
 
-static void wfo_ni_release(struct wfo_pe *pe)
+#if defined(RTL9617C_WIFI_HAS_RECLAIM_CHAINS)
+static void wfo_ni_reclaim_buffers(struct wfo_pe *pe, bool include_swq)
+{
+	u32 heads[64];
+	unsigned int n = 0, total = 0, i;
+
+	if (!pe->ni_dev || !pe->tx.memory)
+		return;
+
+	dma_rmb();
+	/*
+	 * Pass 1: RTL_AX_NI_OWNERS is always accessed uncached by PE1 and holds
+	 * in-flight PCIe WP / discard BID chains.
+	 */
+	for (i = 0; i < RTL_AX_NI_OWNER_SLOTS; i++) {
+		u32 buf = get_unaligned_le32(pe->tx.memory +
+					     RTL_AX_NI_OWNERS + i * 8);
+		u32 det = get_unaligned_le32(pe->tx.memory +
+					     RTL_AX_NI_OWNERS + i * 8 + 4);
+
+		if (!buf || !det)
+			continue;
+		put_unaligned_le32(0, pe->tx.memory + RTL_AX_NI_OWNERS + i * 8);
+		put_unaligned_le32(0, pe->tx.memory + RTL_AX_NI_OWNERS + i * 8 + 4);
+		heads[n++] = buf;
+		if (n == ARRAY_SIZE(heads)) {
+			total += rtl9617c_ni_wifi_radio_reclaim_chains(pe->ni_dev,
+								       pe->slot,
+								       heads, n);
+			n = 0;
+		}
+	}
+
+	/*
+	 * Pass 2: NI_TID_HEAD (0x15000) is maintained via PE1's cached KSEG0
+	 * alias, so only walk it when PE1 cleanly flushed its D-cache before
+	 * stopping. Otherwise skip it to avoid pushing stale recycled BIDs.
+	 */
+	if (include_swq) {
+		for (i = 0; i < RTL9617C_WFO_MAX_MACIDS * RTL9617C_WFO_MAX_TIDS; i++) {
+			u32 head = get_unaligned_le32(pe->tx.memory +
+						      0x15000U + i * 4);
+
+			if (!head)
+				continue;
+			put_unaligned_le32(0, pe->tx.memory + 0x15000U + i * 4);
+			heads[n++] = head;
+			if (n == ARRAY_SIZE(heads)) {
+				total += rtl9617c_ni_wifi_radio_reclaim_chains(pe->ni_dev,
+									       pe->slot,
+									       heads, n);
+				n = 0;
+			}
+		}
+	}
+	if (n)
+		total += rtl9617c_ni_wifi_radio_reclaim_chains(pe->ni_dev,
+							       pe->slot,
+							       heads, n);
+	if (total)
+		dev_info(pe->host_dma_dev,
+			 "wfo radio%u reclaimed %u in-flight NI EQ buffers (swq=%u)\n",
+			 pe->slot, total, include_swq);
+}
+#endif
+
+static void wfo_ni_release(struct wfo_pe *pe, bool tx_cache_flushed)
 {
 #if IS_ENABLED(CONFIG_RTL9617C_WIFI)
 	wfo_ni_unregister_reset(pe);
@@ -2324,6 +2391,9 @@ static void wfo_ni_release(struct wfo_pe *pe)
 		dma_wmb();
 	}
 	rtl9617c_ni_wifi_radio_detach(pe->ni_dev, pe->slot);
+#if defined(RTL9617C_WIFI_HAS_RECLAIM_CHAINS)
+	wfo_ni_reclaim_buffers(pe, tx_cache_flushed);
+#endif
 	pe->ni_active = false;
 	pe->uplink_armed = false;
 	pe->uplink_default_wifi_id = 0;
@@ -6132,7 +6202,7 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 
 	/* Only release NI uplink coherent DMA once PE0/PE1 are confirmed stopped. */
 	if (rx_dma_safe && tx_dma_safe) {
-		wfo_ni_release(pe);
+		wfo_ni_release(pe, tx_stop_err == 0);
 	} else if (pe->ni_active || pe->uplink_armed || pe->ni_reset_registered) {
 		wfo_ni_unregister_reset(pe);
 		dev_err(pe->host_dma_dev,
@@ -6183,6 +6253,7 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	pe->tx_consumer_cached = 0;
 	pe->tx_occupied = 0;
 	pe->tx_paused = false;
+	pe->tx_clean_paused = false;
 	pe->tx_queues_stopped = false;
 	WRITE_ONCE(pe->tx_credit_wake, false);
 	bitmap_copy(preload_save, pe->preload_peers, RTL9617C_WFO_MAX_MACIDS);
@@ -6262,23 +6333,23 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	cancel_work_sync(&pe->a4_sync_work);
 }
 
-static void wfo_try_pause_pe_for_reset(struct wfo_pe *pe, bool is_tx)
+static bool wfo_try_pause_pe_for_reset(struct wfo_pe *pe, bool is_tx)
 {
 	struct pe_probe *slot_pe = is_tx ? &pe->tx : &pe->rx;
 	u8 *engine_mem;
 	u32 cmd, ack;
 
 	if (!slot_pe->memory || !READ_ONCE(slot_pe->attached))
-		return;
+		return false;
 	if (is_tx && !READ_ONCE(pe->tx_active))
-		return;
+		return false;
 	if (!is_tx && !READ_ONCE(pe->rx_owned))
-		return;
+		return false;
 
 	engine_mem = pe_probe_engine_memory(slot_pe);
 	if (engine_mem &&
 	    get_unaligned_le32(engine_mem + PE_PROBE_MAILBOX + 36))
-		return;
+		return false;
 
 	if (is_tx) {
 		cmd = pe->tx_command + 2;
@@ -6301,8 +6372,10 @@ static void wfo_try_pause_pe_for_reset(struct wfo_pe *pe, bool is_tx)
 				pe->tx_command = cmd;
 			else
 				pe->rx_command = cmd;
+			return true;
 		}
 	}
+	return false;
 }
 
 static void wfo_quiesce_for_reset(void *wfo_ctx)
@@ -6310,6 +6383,7 @@ static void wfo_quiesce_for_reset(void *wfo_ctx)
 	struct wfo_pe *pe = wfo_ctx;
 	unsigned long flags;
 	unsigned int macid, tid;
+	bool tx_flushed;
 	u32 last;
 	int ret;
 
@@ -6339,7 +6413,7 @@ static void wfo_quiesce_for_reset(void *wfo_ctx)
 	 * Gracefully pause any healthy PE core before pausing PCIe HAXI DMA or
 	 * asserting PE hardware reset so live cores stop touching BAR2/NI/DDR.
 	 */
-	wfo_try_pause_pe_for_reset(pe, true);
+	tx_flushed = wfo_try_pause_pe_for_reset(pe, true);
 	wfo_try_pause_pe_for_reset(pe, false);
 
 	wfo_dma_pause(pe);
@@ -6363,8 +6437,10 @@ static void wfo_quiesce_for_reset(void *wfo_ctx)
 
 	if (READ_ONCE(pe->rx.attached))
 		pe_probe_stop_timeout(&pe->rx, 15000);
-	if (READ_ONCE(pe->tx.attached))
-		pe_probe_stop_timeout(&pe->tx, 15000);
+	if (READ_ONCE(pe->tx.attached) &&
+	    !pe_probe_stop_timeout(&pe->tx, 15000))
+		tx_flushed = true;
+	pe->tx_clean_paused = tx_flushed;
 
 	WRITE_ONCE(pe->tx_active, false);
 	WRITE_ONCE(pe->rx_owned, false);
@@ -6429,9 +6505,14 @@ static void wfo_halt_and_reclaim(void *wfo_ctx)
 		return;
 
 	mutex_lock(&pe->state_lock);
+	/*
+	 * Release NI and reclaim any in-flight EQ buffers while pe->tx.memory
+	 * still holds PE1's owner/SWQ chains (pe_probe_force_detach_slot zeroes
+	 * pe->tx.memory). PE0/PE1 are already halted by wfo_halt_all_cores().
+	 */
+	wfo_ni_release(pe, pe->tx_clean_paused);
 	pe_probe_force_detach_slot(&pe->rx);
 	pe_probe_force_detach_slot(&pe->tx);
-	wfo_ni_release(pe);
 	wfo_tx_slots_release(pe);
 	wfo_tx_dma_free(pe);
 	wfo_rx_buffers_free(pe);
@@ -6451,6 +6532,7 @@ static void wfo_halt_and_reclaim(void *wfo_ctx)
 	pe->tx_consumer_cached = 0;
 	pe->tx_occupied = 0;
 	pe->tx_paused = false;
+	pe->tx_clean_paused = false;
 	pe->tx_queues_stopped = false;
 	WRITE_ONCE(pe->tx_credit_wake, false);
 	bitmap_zero(pe->tx_pending, WFO_PE_TX_ENTRIES);
