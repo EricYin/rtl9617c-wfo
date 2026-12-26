@@ -6,6 +6,7 @@
  */
 #include <linux/export.h>
 #include <linux/firmware.h>
+#include <linux/kobject.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -87,12 +88,90 @@ static void pe_probe_ungate_clk(struct pe_probe *pe)
 	}
 }
 
+/*
+ * Quiesce one or both live Taroko PE cores into an on-chip IMEM-only spin loop
+ * (zero external AXI reads/writes) before asserting TAURUS_GLB_RST_OFF.
+ * Asserting PE wrapper reset while a live core has an in-flight AXI transaction
+ * to DDR/NI/PCIe can permanently wedge that core's SoC AXI crossbar port.
+ */
+static void pe_probe_park_engines_locked(struct pe_probe * const engines[2])
+{
+	unsigned int core, pending = 0;
+	ktime_t deadline;
+
+	for (core = 0; core < 2; core++) {
+		struct pe_probe *pe = engines[core];
+		u8 *ctrl;
+
+		if (!pe || !pe->memory || !pe->configured)
+			continue;
+		if (pe_probe_read_reset(pe) & BIT(20 + pe->core))
+			continue;
+		ctrl = pe->memory + PE_PROBE_MAILBOX;
+		dma_rmb();
+		if (get_unaligned_le32(ctrl) != PE_PROBE_MAGIC)
+			continue;
+		if (get_unaligned_le32(ctrl + 36))
+			continue;
+		if (get_unaligned_le32(ctrl + PE_PROBE_DEBUG_CMD_WORD * 4) ==
+		    PE_PROBE_DEBUG_PARKED)
+			continue;
+		put_unaligned_le32(PE_PROBE_DEBUG_PARK,
+				   ctrl + PE_PROBE_DEBUG_CMD_WORD * 4);
+		pending |= BIT(core);
+	}
+	if (!pending)
+		return;
+
+	dma_wmb();
+	deadline = ktime_add_ms(ktime_get(), 25);
+	while (pending) {
+		for (core = 0; core < 2; core++) {
+			struct pe_probe *pe = engines[core];
+			u8 *ctrl;
+			u32 cmd;
+
+			if (!(pending & BIT(core)))
+				continue;
+			ctrl = pe->memory + PE_PROBE_MAILBOX;
+			dma_rmb();
+			cmd = get_unaligned_le32(ctrl +
+						 PE_PROBE_DEBUG_CMD_WORD * 4);
+			if (cmd == PE_PROBE_DEBUG_PARKED ||
+			    get_unaligned_le32(ctrl + 36))
+				pending &= ~BIT(core);
+		}
+		if (!pending)
+			break;
+		if (ktime_after(ktime_get(), deadline))
+			break;
+		usleep_range(20, 50);
+	}
+
+	/* Allow parked core's uncached read-back + sync to enter IMEM spin. */
+	udelay(50);
+
+	for (core = 0; core < 2; core++) {
+		if (pending & BIT(core))
+			pr_info("rtl9617c-pe-radio: PE%u IMEM park timed out (core hung?); resetting anyway\n",
+				engines[core]->core);
+	}
+}
+
 static void pe_probe_core_stop(struct pe_probe *pe)
 {
+	struct pe_probe *pair[2] = { NULL, NULL };
+
 	if (!pe->configured)
 		return;
+	pair[pe->core < 2 ? pe->core : 0] = pe;
+	pe_probe_park_engines_locked(pair);
+	/* Assert RCPU reset first so MIPS core halts before PE wrapper reset. */
+	pe_probe_reset(pe, BIT(20 + pe->core));
+	udelay(100);
 	pe_probe_reset(pe, pe->reset_mask);
 	writel(readl(pe->ram) | BIT(5), pe->ram);
+	readl(pe->ram);
 	udelay(1000);
 }
 
@@ -162,13 +241,15 @@ out:
 }
 
 static struct pe_probe *pe_engines[2];
+static struct pe_probe *pe_slot_owner[2][2];
 static unsigned int pe_engine_users[2];
 static bool pe_slot_used[2][2];
 static bool pe_engine_hw_dirty[2];
 /*
  * Lock ordering (strictly acyclic):
  *   pe_lifecycle_lock -> kernfs (sysfs create/remove) -> pe_engine_lock -> pe_fault_lock
- * stats_show() only takes pe_engine_lock, never pe_lifecycle_lock, and
+ * stats_show() only takes pe_engine_lock, never pe_lifecycle_lock;
+ * recover_store() takes no locks at all; and
  * device_create_file()/device_remove_file()/platform_device_unregister() are
  * never called while holding pe_engine_lock.
  */
@@ -176,20 +257,32 @@ static DEFINE_MUTEX(pe_lifecycle_lock);
 static DEFINE_MUTEX(pe_engine_lock);
 static DEFINE_SPINLOCK(pe_fault_lock);
 static u32 pe_fault_notify_address;
+static u32 pe_last_exc_cause[2];
+static u32 pe_last_exc_epc[2];
+static u32 pe_last_exc_badvaddr[2];
+static u32 pe_last_exc_status[2];
+static const struct pe_probe_wdt_ops *pe_wdt_ops;
 
-static void pe_probe_read_stats_locked(const struct pe_probe *pe_engine,
+void pe_probe_set_wdt_ops(const struct pe_probe_wdt_ops *ops)
+{
+	WRITE_ONCE(pe_wdt_ops, ops);
+}
+
+static void pe_probe_read_stats_locked(unsigned int core,
+				       const struct pe_probe *pe_engine,
 				       struct pe_probe_core_stats *out)
 {
-	memset(out, 0, sizeof(*out));
-	if (!pe_engine || !pe_engine->memory || !pe_engine->configured)
-		return;
+	unsigned long flags;
 
-	out->configured = true;
-	dma_rmb();
-	{
+	memset(out, 0, sizeof(*out));
+	if (pe_engine && pe_engine->memory && pe_engine->configured) {
 		const u8 *ctrl = pe_engine->memory + PE_PROBE_MAILBOX;
-		u32 magic = get_unaligned_le32(ctrl);
-		u32 fault = get_unaligned_le32(ctrl + 36);
+		u32 magic, fault;
+
+		out->configured = true;
+		dma_rmb();
+		magic = get_unaligned_le32(ctrl);
+		fault = get_unaligned_le32(ctrl + 36);
 
 		out->fault = (fault != 0);
 		out->running = (magic == PE_PROBE_MAGIC && !out->fault);
@@ -201,6 +294,22 @@ static void pe_probe_read_stats_locked(const struct pe_probe *pe_engine,
 		out->util_permille = min_t(u32,
 					   get_unaligned_le32(ctrl + 154 * 4),
 					   1000U);
+		if (out->fault) {
+			out->exc_cause = get_unaligned_le32(ctrl + 20);
+			out->exc_epc = get_unaligned_le32(ctrl + 24);
+			out->exc_badvaddr = get_unaligned_le32(ctrl + 28);
+			out->exc_status = get_unaligned_le32(ctrl + 32);
+			return;
+		}
+	}
+
+	if (core < 2) {
+		spin_lock_irqsave(&pe_fault_lock, flags);
+		out->exc_cause = pe_last_exc_cause[core];
+		out->exc_epc = pe_last_exc_epc[core];
+		out->exc_badvaddr = pe_last_exc_badvaddr[core];
+		out->exc_status = pe_last_exc_status[core];
+		spin_unlock_irqrestore(&pe_fault_lock, flags);
 	}
 }
 
@@ -213,7 +322,7 @@ int pe_probe_get_core_stats(unsigned int core, struct pe_probe_core_stats *out)
 
 	mutex_lock(&pe_engine_lock);
 	pe_engine = pe_engines[core];
-	pe_probe_read_stats_locked(pe_engine, out);
+	pe_probe_read_stats_locked(core, pe_engine, out);
 	mutex_unlock(&pe_engine_lock);
 	return pe_engine ? 0 : -ENODEV;
 }
@@ -223,6 +332,7 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct pe_probe_core_stats st;
+	const struct pe_probe_wdt_ops *ops;
 	const char *state;
 	int len = 0;
 
@@ -240,9 +350,53 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 	len += sysfs_emit_at(buf, len, "window_cycles=%u\n", st.window_cycles);
 	len += sysfs_emit_at(buf, len, "busy_cycles=%u\n", st.busy_cycles);
 	len += sysfs_emit_at(buf, len, "util_permille=%u\n", st.util_permille);
+	len += sysfs_emit_at(buf, len, "hb_interval_ms=100\n");
+	len += sysfs_emit_at(buf, len, "exc_cause=0x%08x\n", st.exc_cause);
+	len += sysfs_emit_at(buf, len, "exc_epc=0x%08x\n", st.exc_epc);
+	len += sysfs_emit_at(buf, len, "exc_badvaddr=0x%08x\n", st.exc_badvaddr);
+	len += sysfs_emit_at(buf, len, "exc_status=0x%08x\n", st.exc_status);
+
+	ops = READ_ONCE(pe_wdt_ops);
+	if (ops && ops->get_info) {
+		struct pe_probe_wdt_info wdt = {};
+
+		ops->get_info(&wdt);
+		len += sysfs_emit_at(buf, len, "watchdog_state=%s\n",
+				     wdt.state ? wdt.state : "unknown");
+		len += sysfs_emit_at(buf, len, "recovery_count=%u\n",
+				     wdt.recoveries);
+		len += sysfs_emit_at(buf, len, "recovery_failures=%u\n",
+				     wdt.failures);
+		len += sysfs_emit_at(buf, len, "hang_count=%u\n",
+				     wdt.hangs);
+		len += sysfs_emit_at(buf, len, "fault_count=%u\n",
+				     wdt.faults);
+		len += sysfs_emit_at(buf, len, "last_recovery_reason=%s\n",
+				     wdt.last_reason ? wdt.last_reason : "none");
+		len += sysfs_emit_at(buf, len, "last_recovery_ms=%u\n",
+				     wdt.last_ms);
+	}
 	return len;
 }
 static DEVICE_ATTR_RO(stats);
+
+static ssize_t recover_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct platform_device *pdev = to_platform_device(dev);
+	const struct pe_probe_wdt_ops *ops;
+
+	if (pdev->id < 0 || pdev->id >= 2)
+		return -ENODEV;
+
+	/* Never hold pe-core locks here: request_recover schedules async work. */
+	ops = READ_ONCE(pe_wdt_ops);
+	if (!ops || !ops->request_recover)
+		return -EOPNOTSUPP;
+	ops->request_recover((unsigned int)pdev->id, "sysfs");
+	return count;
+}
+static DEVICE_ATTR_WO(recover);
 
 static void pe_probe_core_free(struct pe_probe *pe)
 {
@@ -276,6 +430,10 @@ static void pe_probe_core_free(struct pe_probe *pe)
 	if (pe->memory)
 		dma_free_coherent(&pe->device->dev, PE_PROBE_BYTES,
 				  pe->memory, pe->dma);
+	if (pe->recover_file && pe->device) {
+		device_remove_file(&pe->device->dev, &dev_attr_recover);
+		pe->recover_file = false;
+	}
 	if (pe->stats_file && pe->device) {
 		device_remove_file(&pe->device->dev, &dev_attr_stats);
 		pe->stats_file = false;
@@ -344,6 +502,9 @@ static int pe_probe_core_alloc(struct pe_probe *pe)
 	ret = device_create_file(&pe->device->dev, &dev_attr_stats);
 	if (!ret)
 		pe->stats_file = true;
+	ret = device_create_file(&pe->device->dev, &dev_attr_recover);
+	if (!ret)
+		pe->recover_file = true;
 	ret = dma_coerce_mask_and_coherent(&pe->device->dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
@@ -483,31 +644,82 @@ static int pe_probe_core_start(struct pe_probe *pe)
 	return 0;
 }
 
-void pe_probe_report_faults(void)
+unsigned int pe_probe_report_faults(void)
 {
-	unsigned int core;
+	unsigned int core, mask = 0;
 	unsigned long flags;
 
 	spin_lock_irqsave(&pe_fault_lock, flags);
 	for (core = 0; core < 2; core++) {
 		struct pe_probe *pe = READ_ONCE(pe_engines[core]);
 		u8 *control;
+		u32 cause, epc, badvaddr, status;
 
-		if (!pe || !pe->configured || pe->fault_reported)
+		if (!pe || !pe->configured)
 			continue;
 		control = pe->memory + PE_PROBE_MAILBOX;
 		if (!get_unaligned_le32(control + 36))
 			continue;
 		dma_rmb();
+		mask |= BIT(core);
+		if (pe->fault_reported)
+			continue;
 		pe->fault_reported = true;
+		cause = get_unaligned_le32(control + 20);
+		epc = get_unaligned_le32(control + 24);
+		badvaddr = get_unaligned_le32(control + 28);
+		status = get_unaligned_le32(control + 32);
+		pe_last_exc_cause[core] = cause;
+		pe_last_exc_epc[core] = epc;
+		pe_last_exc_badvaddr[core] = badvaddr;
+		pe_last_exc_status[core] = status;
 		pr_err("rtl9617c-pe-radio: PE%u exception Cause=%08x EPC=%08x BadVAddr=%08x Status=%08x AXI_ctrl=%08x AXI_debug=%08x\n",
-		       core, get_unaligned_le32(control + 20),
-		       get_unaligned_le32(control + 24),
-		       get_unaligned_le32(control + 28),
-		       get_unaligned_le32(control + 32),
+		       core, cause, epc, badvaddr, status,
 		       readl(pe->debug), readl(pe->debug + 4));
 	}
 	spin_unlock_irqrestore(&pe_fault_lock, flags);
+	return mask;
+}
+
+int pe_probe_inject_debug(unsigned int core, u32 cmd)
+{
+	struct pe_probe *pe_engine;
+	int ret = 0;
+
+	if (core >= 2)
+		return -EINVAL;
+
+	mutex_lock(&pe_engine_lock);
+	pe_engine = pe_engines[core];
+	if (!pe_engine || !pe_engine->memory || !pe_engine->configured) {
+		ret = -ENODEV;
+	} else {
+		put_unaligned_le32(cmd, pe_engine->memory + PE_PROBE_MAILBOX +
+				   PE_PROBE_DEBUG_CMD_WORD * 4);
+		dma_wmb();
+	}
+	mutex_unlock(&pe_engine_lock);
+	return ret;
+}
+
+void pe_probe_uevent(unsigned int core, char *envp[])
+{
+	struct pe_probe *pe_engine;
+	struct device *dev = NULL;
+
+	if (core >= 2)
+		return;
+
+	mutex_lock(&pe_engine_lock);
+	pe_engine = pe_engines[core];
+	if (pe_engine && pe_engine->device)
+		dev = get_device(&pe_engine->device->dev);
+	mutex_unlock(&pe_engine_lock);
+
+	if (!dev)
+		return;
+	kobject_uevent_env(&dev->kobj, KOBJ_CHANGE, envp);
+	put_device(dev);
 }
 
 void pe_probe_fault_notify(u32 address)
@@ -600,6 +812,7 @@ int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core)
 	spin_unlock_irqrestore(&pe_fault_lock, flags);
 	pe_engine_users[core]++;
 	pe_slot_used[core][slot] = true;
+	pe_slot_owner[core][slot] = pe;
 	mutex_unlock(&pe_engine_lock);
 
 	ret = 0;
@@ -691,8 +904,12 @@ int pe_probe_start(struct pe_probe *pe)
 			ret = -EIO;
 		}
 		if (ret) {
-			pr_err("rtl9617c-pe-radio: PE%u boot timeout (status=%08x)\n",
-			       pe->core, status);
+			pr_err("rtl9617c-pe-radio: PE%u boot timeout (status=%08x rst=%08x ram=%08x AXI_ctrl=%08x AXI_debug=%08x)\n",
+			       pe->core, status,
+			       pe_probe_read_reset(pe_engine),
+			       readl(pe_engine->ram),
+			       readl(pe_engine->debug),
+			       readl(pe_engine->debug + 4));
 			mutex_lock(&pe_engine_lock);
 			pe_probe_core_stop(pe_engine);
 			pe_engine->configured = false;
@@ -728,7 +945,8 @@ unlock:
 	return ret;
 }
 
-static int pe_probe_stop_locked(struct pe_probe *pe)
+static int pe_probe_stop_locked_timeout(struct pe_probe *pe,
+					unsigned int timeout_us)
 {
 	struct pe_probe *pe_engine;
 	u8 *control;
@@ -744,6 +962,11 @@ static int pe_probe_stop_locked(struct pe_probe *pe)
 		return 0;
 	}
 	control = pe_engine->memory + PE_PROBE_MAILBOX;
+	dma_rmb();
+	if (get_unaligned_le32(control + 36)) {
+		pe_probe_report_faults();
+		return -EIO;
+	}
 	generation = get_unaligned_le32(control + (142 + pe->slot) * 4) + 1;
 	put_unaligned_le32(0, control + (140 + pe->slot) * 4);
 	dma_wmb();
@@ -751,7 +974,7 @@ static int pe_probe_stop_locked(struct pe_probe *pe)
 	ret = read_poll_timeout(get_unaligned_le32, status,
 				status == generation ||
 				get_unaligned_le32(control + 36),
-				10, 100000, false,
+				10, timeout_us, false,
 				control + (144 + pe->slot) * 4);
 	if (get_unaligned_le32(control + 36)) {
 		pe_probe_report_faults();
@@ -762,7 +985,12 @@ static int pe_probe_stop_locked(struct pe_probe *pe)
 	return ret;
 }
 
-int pe_probe_stop(struct pe_probe *pe)
+static int pe_probe_stop_locked(struct pe_probe *pe)
+{
+	return pe_probe_stop_locked_timeout(pe, 100000);
+}
+
+int pe_probe_stop_timeout(struct pe_probe *pe, unsigned int timeout_us)
 {
 	int ret;
 
@@ -770,9 +998,14 @@ int pe_probe_stop(struct pe_probe *pe)
 		return 0;
 
 	mutex_lock(&pe_lifecycle_lock);
-	ret = pe_probe_stop_locked(pe);
+	ret = pe_probe_stop_locked_timeout(pe, timeout_us);
 	mutex_unlock(&pe_lifecycle_lock);
 	return ret;
+}
+
+int pe_probe_stop(struct pe_probe *pe)
+{
+	return pe_probe_stop_timeout(pe, 100000);
 }
 
 bool pe_probe_quiesce_for_free(struct pe_probe *pe)
@@ -823,6 +1056,80 @@ void pe_probe_halt_all(void)
 	mutex_unlock(&pe_lifecycle_lock);
 }
 
+void pe_probe_force_halt_all(void)
+{
+	struct pe_probe *engines[2];
+	unsigned int core, slot;
+	unsigned long flags;
+
+	mutex_lock(&pe_lifecycle_lock);
+	mutex_lock(&pe_engine_lock);
+	engines[0] = pe_engines[0];
+	engines[1] = pe_engines[1];
+
+	/* Park any still-running PE cores into IMEM before asserting reset. */
+	pe_probe_park_engines_locked(engines);
+
+	spin_lock_irqsave(&pe_fault_lock, flags);
+	for (core = 0; core < 2; core++) {
+		if (pe_engines[core]) {
+			pe_engines[core]->configured = false;
+			pe_engines[core]->fault_reported = false;
+		}
+	}
+	spin_unlock_irqrestore(&pe_fault_lock, flags);
+
+	/* Staged reset: halt Taroko RCPU cores first, then assert PE wrapper reset. */
+	for (core = 0; core < 2; core++) {
+		if (engines[core])
+			pe_probe_reset(engines[core], BIT(20 + core));
+	}
+	udelay(100);
+
+	for (core = 0; core < 2; core++) {
+		struct pe_probe *pe_engine = engines[core];
+
+		if (pe_engine) {
+			pe_probe_reset(pe_engine, pe_engine->reset_mask);
+			writel(readl(pe_engine->ram) | BIT(5), pe_engine->ram);
+			readl(pe_engine->ram);
+			/* Preserve pe_engine->bar2_phys[0..1] across recovery. */
+		}
+		pe_engine_hw_dirty[core] = false;
+		for (slot = 0; slot < 2; slot++) {
+			if (pe_slot_used[core][slot] && !pe_slot_owner[core][slot])
+				pe_slot_used[core][slot] = false;
+		}
+	}
+	udelay(1000);
+	mutex_unlock(&pe_engine_lock);
+	mutex_unlock(&pe_lifecycle_lock);
+}
+
+void pe_probe_force_detach_slot(struct pe_probe *pe)
+{
+	struct pe_probe *pe_engine;
+	size_t ctx_bytes;
+
+	if (!pe || pe->core >= 2 || !pe->memory)
+		return;
+
+	ctx_bytes = pe->core == 1 ? PE_PROBE_TX_BYTES : PE_PROBE_BYTES;
+	mutex_lock(&pe_lifecycle_lock);
+	mutex_lock(&pe_engine_lock);
+	pe_engine = pe_engines[pe->core];
+	if (WARN_ON(pe_engine && pe_engine->configured)) {
+		mutex_unlock(&pe_engine_lock);
+		mutex_unlock(&pe_lifecycle_lock);
+		return;
+	}
+	pe->attached = false;
+	memset(pe->memory, 0, ctx_bytes);
+	dma_wmb();
+	mutex_unlock(&pe_engine_lock);
+	mutex_unlock(&pe_lifecycle_lock);
+}
+
 void pe_probe_free(struct pe_probe *pe)
 {
 	struct pe_probe *pe_engine;
@@ -844,6 +1151,9 @@ void pe_probe_free(struct pe_probe *pe)
 
 	ctx_bytes = pe->core == 1 ? PE_PROBE_TX_BYTES : PE_PROBE_BYTES;
 	mutex_lock(&pe_engine_lock);
+	if (pe->core < 2 && pe->slot < 2 &&
+	    pe_slot_owner[pe->core][pe->slot] == pe)
+		pe_slot_owner[pe->core][pe->slot] = NULL;
 	pe_engine = pe_engines[pe->core];
 	if (pe_engine && pe_engine_users[pe->core] > 0 &&
 	    !--pe_engine_users[pe->core]) {
@@ -857,6 +1167,8 @@ void pe_probe_free(struct pe_probe *pe)
 		if (detached_engine) {
 			pe_slot_used[pe->core][0] = false;
 			pe_slot_used[pe->core][1] = false;
+			pe_slot_owner[pe->core][0] = NULL;
+			pe_slot_owner[pe->core][1] = NULL;
 		} else if (pe->slot < 2 && !ret) {
 			pe_slot_used[pe->core][pe->slot] = false;
 		}

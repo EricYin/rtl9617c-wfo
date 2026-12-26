@@ -12,6 +12,7 @@ struct packed_word { u32 value; } __attribute__((packed));
 #define PE_PTP_TIMER_VA 0xb000e01cU
 #define PE_PTP_NS_MASK 0x3fffffffU
 #define PE_NS_PER_SEC 1000000000U
+#define PE_HB_TARGET_NS 100000000U
 #define PE_WIN_TARGET_NS 200000000U
 #define PE_PTP_POLL_DIV 2048U
 #define PE_CTRL_HEARTBEAT 150U
@@ -19,9 +20,15 @@ struct packed_word { u32 value; } __attribute__((packed));
 #define PE_CTRL_WIN_CYCLES 152U
 #define PE_CTRL_BUSY_CYCLES 153U
 #define PE_CTRL_UTIL_PERMILLE 154U
+#define PE_CTRL_DEBUG_CMD 155U
+#define PE_DEBUG_CMD_HANG 0xDEAD0001U
+#define PE_DEBUG_CMD_FAULT 0xDEAD0002U
+#define PE_DEBUG_CMD_PARK 0x5041524BU
+#define PE_DEBUG_ACK_PARKED 0x50415241U
 /* NI queue metadata and private request lengths: lower16 bits are bytes. */
 #define NI_PREFIX_READY BIT(24)
 #define NI_M2U BIT(25)
+#define NI_TCP_ACK BIT(26)
 #include "rx-geometry.h"
 #define get_unaligned_le32(p) (((const struct packed_word *)(p))->value)
 #include "physts.h"
@@ -31,6 +38,8 @@ struct packed_word { u32 value; } __attribute__((packed));
 #include "amsdu-queue.h"
 #include "qos.h"
 #include "multicast.h"
+#include "mib.h"
+#include "a4-db.h"
 #include <linux/rtl9617c-qm-layout.h>
 
 static const u32 txbd_indices[] = { 0x1058, 0x105c, 0x1060, 0x1064, 0x1078, 0x107c };
@@ -370,18 +379,25 @@ static u32 ni_build_payload(volatile u32 *mailbox, u8 *memory,
 	u32 ap0 = local_ap[0], ap1 = local_ap[1];
 	if (!(ap0 | (ap1 & 65535))) { ap0 = mailbox[16]; ap1 = mailbox[17]; }
 	u32 amsdu = !!(flags & BIT(21)), client = !!(flags & BIT(23));
+	u32 a4 = header_bytes >= 30;
 	const u32 *bssid = (const void *)(memory + 0xe400 + macid * 8);
-	/* AP M2U changes only the 802.11 receiver. Keep FromDS, the
-	 * original source in Address 3 and the multicast IP payload.
-	 */
-	u32 peer_ra = client || (request[9] & NI_M2U);
+	/* AP M2U and 4-address frames target the wireless peer in Address 1. */
+	u32 peer_ra = a4 || client || (request[9] & NI_M2U);
 	u32 ra0 = peer_ra ? bssid[0] : da0;
-	u32 ra1 = peer_ra ? bssid[1] & 65535 : addresses & 65535;
-	u32 addr30 = client ? (amsdu ? ra0 : da0) : (amsdu ? ap0 : addresses >> 16 | sa << 16);
-	u32 addr31 = client ? (amsdu ? ra1 : addresses & 65535) : (amsdu ? ap1 & 65535 : sa >> 16);
-	u32 header_words[9];
+	u32 ra1 = peer_ra ? (bssid[1] & 65535) : (addresses & 65535);
+	u32 sa0 = (addresses >> 16) | (sa << 16);
+	u32 sa1 = sa >> 16;
+	u32 bss0 = client ? ra0 : ap0;
+	u32 bss1 = client ? ra1 : (ap1 & 65535);
+	u32 addr30 = a4 ? (amsdu ? bss0 : da0) :
+		(client ? (amsdu ? ra0 : da0) : (amsdu ? ap0 : sa0));
+	u32 addr31 = a4 ? (amsdu ? bss1 : (addresses & 65535)) :
+		(client ? (amsdu ? ra1 : (addresses & 65535)) : (amsdu ? (ap1 & 65535) : sa1));
+	u32 qos_ctrl = tid | (flags & BIT(20) ? 0x10 : 0) | (amsdu ? 0x80 : 0);
+	u32 header_words[10];
 	u8 *header = (void *)header_words;
-	header_words[0] = (header_bytes == 26 ? 0x88 : 0x08) | (client ? 0x0100 : 0x0200) |
+	header_words[0] = (header_bytes == 26 || header_bytes == 32 ? 0x88 : 0x08) |
+		(a4 ? 0x0300 : (client ? 0x0100 : 0x0200)) |
 		(flags & (BIT(15) | BIT(16)) ? 0x4000 : 0) |
 		(flags & BIT(19) ? 0x2000 : 0);
 	header_words[1] = ra0;
@@ -389,25 +405,39 @@ static u32 ni_build_payload(volatile u32 *mailbox, u8 *memory,
 	header_words[3] = ap0 >> 16 | ap1 << 16;
 	header_words[4] = addr30;
 	header_words[5] = addr31 | sequence << 20;
-	header_words[6] = tid | (flags & BIT(20) ? 0x10 : 0) | (amsdu ? 0x80 : 0);
+	if (a4) {
+		u32 addr40 = amsdu ? bss0 : sa0;
+		u32 addr41 = amsdu ? bss1 : sa1;
+		header_words[6] = addr40;
+		header_words[7] = (addr41 & 0xffff) | (qos_ctrl << 16);
+	} else {
+		header_words[6] = qos_ctrl;
+	}
 	if (amsdu) {
-		u32 pad = 0;
+		u32 pad = 0, lead = header_bytes + 8;
 		for (u32 n = 0; n < frames; n++) {
 			u32 input = request[8 + n * 2], metadata = request[9 + n * 2];
 			u32 bytes = metadata & 65535;
-			u32 output = input - (n ? 8 + pad : 34);
+			u32 output = input - (n ? 8 + pad : lead);
 #ifdef PE_UPLINK
 			if (!(metadata & NI_PREFIX_READY))
 #endif
 				amsdu_prefix(uncached(input), bytes);
 			if (!n) {
 				u8 *out = uncached(output);
-				/* Headroom puts the WLAN header at word offset two. */
-				out[0] = header[0]; out[1] = header[1];
-				for (u32 i = 2; i < 26; i += 4)
-					*(u32 *)(out + i) = ((const struct packed_word *)(header + i))->value;
+				if (a4) {
+					/* 4-addr QoS lead=40 keeps output 4-byte aligned on MIPS32. */
+					u32 *outw = (u32 *)out;
+					for (u32 i = 0; i < 8; i++)
+						outw[i] = header_words[i];
+				} else {
+					/* 3-addr QoS lead=34 puts the WLAN header at word offset two. */
+					out[0] = header[0]; out[1] = header[1];
+					for (u32 i = 2; i < 26; i += 4)
+						*(u32 *)(out + i) = ((const struct packed_word *)(header + i))->value;
+				}
 			} else for (u32 i = 0; i < pad; i++) ((u8 *)uncached(output))[i] = 0;
-			address(page + 64 + n * 6, output, bytes + (n ? 8 + pad : 34), n + 1 == frames);
+			address(page + 64 + n * 6, output, bytes + (n ? 8 + pad : lead), n + 1 == frames);
 			pad = (0U - bytes - 8) & 3;
 		}
 		mailbox[57]++;
@@ -421,6 +451,7 @@ static u32 ni_build_payload(volatile u32 *mailbox, u8 *memory,
 		header_copy(uncached(output), header, header_bytes + 8);
 		address(page + 64, output, request[2] & 0x3fff, 1);
 	}
+	if (a4) mailbox[RTL_AX_TX_A4_FRAMES] += frames;
 	mailbox[18] = request[0]; mailbox[19] = flags; mailbox[20] = request[2];
 	mailbox[21] = request[8];
 	return sequence;
@@ -714,6 +745,35 @@ static void __attribute__((section(".rxq"), noinline, minsize)) pe_tx_publish(vo
 	mailbox[RTL_AX_TX_PUBLISH_READ] = read;
 }
 
+static inline u32 wfo_hw_ns(void)
+{
+	return (*(volatile u32 *)PE_PTP_TIMER_VA) & PE_PTP_NS_MASK;
+}
+
+static inline u32 wfo_delta_ns(u32 now, u32 prev)
+{
+	return (now >= prev) ? (now - prev) : (now + PE_NS_PER_SEC - prev);
+}
+
+static void __attribute__((section(".rxq"), noinline)) pe_prof_record(
+	volatile struct rtl_ax_pe_prof_slot *slot, u32 dt)
+{
+	u32 lo = slot->total_ns_lo + dt;
+
+	if (lo < dt)
+		slot->total_ns_hi++;
+	slot->total_ns_lo = lo;
+	slot->calls++;
+	if (dt > slot->max_ns)
+		slot->max_ns = dt;
+}
+
+static void __attribute__((section(".rxq"), noinline)) pe_prof_end(
+	volatile struct rtl_ax_pe_prof_slot *slot, u32 t0)
+{
+	pe_prof_record(slot, wfo_delta_ns(wfo_hw_ns(), t0));
+}
+
 #include "rtl9617c-radio-uplink.h"
 #include "rtl9617c-radio-downlink.h"
 #else
@@ -816,16 +876,6 @@ static void __attribute__((section(".rxq"), noinline)) ni_recycle(volatile u32 *
 	if (released) mailbox[30] -= released;
 }
 
-static inline u32 wfo_hw_ns(void)
-{
-	return (*(volatile u32 *)PE_PTP_TIMER_VA) & PE_PTP_NS_MASK;
-}
-
-static inline u32 wfo_delta_ns(u32 now, u32 prev)
-{
-	return (now >= prev) ? (now - prev) : (now + PE_NS_PER_SEC - prev);
-}
-
 static u32 __attribute__((noinline, minsize)) wfo_calc_permille(u32 busy, u32 total)
 {
 	u32 p;
@@ -855,28 +905,49 @@ static u32 __attribute__((section(".rxq"), noinline)) pe0_service_slot(
 	u32 slot_tag = (((*(volatile u32 *)uncached(addresses[
 		*(u32 *)(memory + RTL_AX_RX_SLOT_MAP + mailbox[81] * 4)]) >> 16) & 8191) ==
 		(mailbox[82] == 8191 ? 1 : mailbox[82] + 1));
+	u32 prof_on = ((const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB))->prof_enable;
+	volatile struct rtl_ax_pe_prof *prof = (void *)(memory + RTL_AX_PE_PROF);
 
 	if (rd0 != wr0 || pr0 != wr0 || slot_tag) {
 		u32 t0 = wfo_hw_ns();
 		pe_rxq_batch(mailbox, addresses);
+		u32 t_mid = prof_on ? wfo_hw_ns() : 0;
+		if (prof_on)
+			pe_prof_record(&prof->pe0.rxq_capture, wfo_delta_ns(t_mid, t0));
 		pe_rx_work_batch(mailbox, addresses);
-		if (mailbox[RTL_AX_RX_WORK_READ] != rd0 ||
-		    mailbox[RTL_AX_RX_WORK_WRITE] != wr0 ||
-		    mailbox[RTL_AX_RX_WORK_PROCESS] != pr0 ||
-		    mailbox[90] != sub0) {
+		u32 active = mailbox[RTL_AX_RX_WORK_READ] != rd0 ||
+			     mailbox[RTL_AX_RX_WORK_WRITE] != wr0 ||
+			     mailbox[RTL_AX_RX_WORK_PROCESS] != pr0 ||
+			     mailbox[90] != sub0;
+		if (prof_on || active) {
 			u32 t1 = wfo_hw_ns();
 			u32 dt = wfo_delta_ns(t1, t0);
-			*sample_now = t1;
-			*have_now = 1;
-			if (dt < PE_WIN_TARGET_NS)
-				*win_busy += dt;
-			return 1;
+			if (prof_on) {
+				pe_prof_record(&prof->pe0.rx_work, wfo_delta_ns(t1, t_mid));
+				pe_prof_record(&prof->pe0.pe0_loop, dt);
+			}
+			if (active) {
+				*sample_now = t1;
+				*have_now = 1;
+				if (dt < PE_WIN_TARGET_NS)
+					*win_busy += dt;
+				return 1;
+			}
 		}
 		return 0;
 	}
 	if (!(++(*rx_poll_p) & 15)) {
+		u32 t0 = prof_on ? wfo_hw_ns() : 0;
 		pe_rxq_batch(mailbox, addresses);
+		u32 t_mid = prof_on ? wfo_hw_ns() : 0;
+		if (prof_on)
+			pe_prof_record(&prof->pe0.rxq_capture, wfo_delta_ns(t_mid, t0));
 		pe_rx_work_batch(mailbox, addresses);
+		if (prof_on) {
+			u32 t1 = wfo_hw_ns();
+			pe_prof_record(&prof->pe0.rx_work, wfo_delta_ns(t1, t_mid));
+			pe_prof_record(&prof->pe0.pe0_loop, wfo_delta_ns(t1, t0));
+		}
 		if (mailbox[RTL_AX_RX_WORK_READ] != rd0 ||
 		    mailbox[RTL_AX_RX_WORK_WRITE] != wr0 ||
 		    mailbox[RTL_AX_RX_WORK_PROCESS] != pr0 ||
@@ -912,15 +983,37 @@ static u32 __attribute__((section(".rxq"), noinline)) pe1_check_hint(
 }
 
 static void __attribute__((section(".rxq"), noinline, minsize)) wfo_telemetry_sample(
-	volatile u32 *control, u32 now_ns, u32 *win_start, u32 *prev_ns,
+	volatile u32 *control, u32 now_ns, u32 *win_start, u32 *hb_start, u32 *prev_ns,
 	u32 *win_busy, u32 *fallback_loops)
 {
+	u32 debug_cmd = control[PE_CTRL_DEBUG_CMD];
+
+	if (debug_cmd) {
+		if (debug_cmd == PE_DEBUG_CMD_PARK) {
+			pe_cache_flush();
+			control[PE_CTRL_DEBUG_CMD] = PE_DEBUG_ACK_PARKED;
+			sync();
+			/* Drain uncached write buffer before entering IMEM-only spin. */
+			if (control[PE_CTRL_DEBUG_CMD] == PE_DEBUG_ACK_PARKED)
+				sync();
+			for (;;)
+				__asm__ volatile("nop; nop; nop; nop" ::: "memory");
+		}
+		if (debug_cmd == PE_DEBUG_ACK_PARKED)
+			return;
+		control[PE_CTRL_DEBUG_CMD] = 0;
+		sync();
+		if (debug_cmd == PE_DEBUG_CMD_HANG)
+			for (;;) ;
+		if (debug_cmd == PE_DEBUG_CMD_FAULT)
+			*(volatile u32 *)0x1U = 0;
+	}
 	if (now_ns == *prev_ns) {
-		if (++(*fallback_loops) >= 200U) {
+		if (++(*fallback_loops) >= 100U) {
 			control[PE_CTRL_WIN_CYCLES] = 0;
 			control[PE_CTRL_BUSY_CYCLES] = 0;
 			control[PE_CTRL_UTIL_PERMILLE] = 0;
-			control[PE_CTRL_UPTIME_MS] = control[PE_CTRL_UPTIME_MS] + 200U;
+			control[PE_CTRL_UPTIME_MS] = control[PE_CTRL_UPTIME_MS] + 100U;
 			sync();
 			control[PE_CTRL_HEARTBEAT] = control[PE_CTRL_HEARTBEAT] + 1U;
 			*win_busy = 0;
@@ -930,14 +1023,18 @@ static void __attribute__((section(".rxq"), noinline, minsize)) wfo_telemetry_sa
 	}
 	*prev_ns = now_ns;
 	*fallback_loops = 0;
+	u32 hb_elapsed = wfo_delta_ns(now_ns, *hb_start);
+	if (hb_elapsed >= PE_HB_TARGET_NS) {
+		control[PE_CTRL_UPTIME_MS] = control[PE_CTRL_UPTIME_MS] + (hb_elapsed / 1000000U);
+		sync();
+		control[PE_CTRL_HEARTBEAT] = control[PE_CTRL_HEARTBEAT] + 1U;
+		*hb_start = now_ns;
+	}
 	u32 elapsed = wfo_delta_ns(now_ns, *win_start);
 	if (elapsed >= PE_WIN_TARGET_NS) {
 		control[PE_CTRL_WIN_CYCLES] = elapsed;
 		control[PE_CTRL_BUSY_CYCLES] = *win_busy;
 		control[PE_CTRL_UTIL_PERMILLE] = wfo_calc_permille(*win_busy, elapsed);
-		control[PE_CTRL_UPTIME_MS] = control[PE_CTRL_UPTIME_MS] + (elapsed / 1000000U);
-		sync();
-		control[PE_CTRL_HEARTBEAT] = control[PE_CTRL_HEARTBEAT] + 1U;
 		*win_busy = 0;
 		*win_start = now_ns;
 	}
@@ -967,10 +1064,11 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 	control[PE_CTRL_WIN_CYCLES] = 0;
 	control[PE_CTRL_BUSY_CYCLES] = 0;
 	control[PE_CTRL_UTIL_PERMILLE] = 0;
+	control[PE_CTRL_DEBUG_CMD] = 0;
 	sync();
 
 	control[0] = 0x50455744;
-	u32 win_start = wfo_hw_ns(), prev_ns = win_start, win_busy = 0;
+	u32 win_start = wfo_hw_ns(), hb_start = win_start, prev_ns = win_start, win_busy = 0;
 	u32 idle_polls = 0, fallback_loops = 0;
 	for (;;) {
 		u32 did_work = 0, sample_now = 0, have_now = 0;
@@ -998,6 +1096,8 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 			mailbox[60] = control[60];
 			if (PE_TX_CORE)
 				mailbox[RTL_AX_MC_VERSION] = RTL_AX_MC_ABI;
+			mailbox[RTL_AX_A4_VERSION] = RTL_AX_A4_ABI;
+			((volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB))->version = RTL_AX_PE_MIB_ABI;
 			sync(); mailbox[0] = 0x50455744;
 		}
 		u32 command = mailbox[3];
@@ -1055,13 +1155,23 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 		/* PE1 serializes notifications from both cores on SOFT1. */
 		if (mailbox[RTL_AX_RX_EVENT_CONTEXT])
 			pe_event_flush(uncached(mailbox[RTL_AX_RX_EVENT_CONTEXT]));
+		const volatile struct rtl_ax_pe_mib *mib =
+			(const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB);
+		volatile struct rtl_ax_pe_prof *prof =
+			(volatile struct rtl_ax_pe_prof *)(memory + RTL_AX_PE_PROF);
+		u32 prof_on = mib->prof_enable;
 		u32 rp0 = mailbox[70], rec0 = mailbox[29], sent0 = mailbox[28];
 		u32 comp0 = mailbox[45], rpt0 = mailbox[75], swq0 = mailbox[38];
 		u32 pw0 = mailbox[RTL_AX_TX_PUBLISH_WRITE], pr0 = mailbox[RTL_AX_TX_PUBLISH_READ];
 		u32 pe1_hint = pe1_check_hint(mailbox, consumer);
 		u32 t0 = pe1_hint ? wfo_hw_ns() : 0;
+		u32 pt0 = (prof_on && pe1_hint) ? t0 : 0;
 #endif
 		pe_rpq(mailbox, memory);
+#ifdef PE_UPLINK
+		if (pt0 && mailbox[70] != rp0)
+			pe_prof_end(&prof->pe1.rpq, pt0);
+#endif
 #ifndef PE_UPLINK
 		for (u32 budget = 0; budget < 16; budget++) {
 			u32 before = mailbox[81] | mailbox[RTL_AX_RX_WORK_PROCESS] << 8;
@@ -1073,7 +1183,16 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 #ifdef PE_UPLINK
 		if (mailbox[24]) ni_ps_scan(mailbox, memory);
 #endif
-		if (mailbox[30]) ni_recycle(mailbox, memory);
+		if (mailbox[30]) {
+#ifdef PE_UPLINK
+			u32 pt = prof_on ? wfo_hw_ns() : 0;
+			ni_recycle(mailbox, memory);
+			if (prof_on)
+				pe_prof_end(&prof->pe1.recycle, pt);
+#else
+			ni_recycle(mailbox, memory);
+#endif
+		}
 		u32 arm_producer = mailbox[8];
 #ifdef PE_UPLINK
 		/* An idle non-offloaded radio still services reports and events,
@@ -1106,9 +1225,18 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 #ifdef PE_UPLINK
 				/* Share admission work across this bounded publish turn;
 				 * refill early if selections consume the queued input. */
-				if (!burst || mailbox[38] < 8)
-					ni_ingest(mailbox, memory);
-				ni_frames = ni_select(mailbox, memory, ni_request);
+				if (!burst || mailbox[38] < 8) {
+					u32 pt = prof_on ? wfo_hw_ns() : 0;
+					u32 ingested = ni_ingest(mailbox, memory);
+					if (prof_on && ingested)
+						pe_prof_end(&prof->pe1.ni_ingest, pt);
+				}
+				{
+					u32 pt = prof_on ? wfo_hw_ns() : 0;
+					ni_frames = ni_select(mailbox, memory, ni_request);
+					if (prof_on && ni_frames)
+						pe_prof_end(&prof->pe1.ni_select, pt);
+				}
 				if (!ni_frames) goto publish_tx;
 #else
 				u32 queued = ((ni[0x7060 / 4] - mailbox[26]) & 1023) / 8;
@@ -1227,17 +1355,24 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 		{
 			u32 staged = (mailbox[RTL_AX_TX_PUBLISH_WRITE] - mailbox[RTL_AX_TX_PUBLISH_READ]) & 15;
 			if (staged) {
-				if (staged_arm[slot] || staged >= 8) {
-					pe_tx_publish(mailbox, 16, local.tx_requests[slot]);
-					if (mailbox[RTL_AX_TX_PUBLISH_READ] == mailbox[RTL_AX_TX_PUBLISH_WRITE])
-						staged_arm[slot] = 0;
-				} else {
+				u32 stage_frames = mib->tx_stage_frames ? mib->tx_stage_frames : 8U;
+				u32 do_pub = staged_arm[slot] || staged >= stage_frames;
+				if (!do_pub) {
 					volatile u32 *bar = (void *)mailbox[2];
 					u32 now_tsf = bar[0xc438 / 4];
+					u32 stage_us = mib->tx_stage_us ? mib->tx_stage_us : 120U;
 					u32 ring = local.tx_requests[slot][mailbox[RTL_AX_TX_PUBLISH_READ]][1] & 7;
 					u32 busy = ((bar[txbd_indices[ring] / 4] >> 16) & RTL_AX_TX_MASK) != mailbox[32 + ring];
-					if (!busy || (u32)(now_tsf - first_stage_tsf[slot]) >= 120)
-						pe_tx_publish(mailbox, 16, local.tx_requests[slot]);
+					if (!busy || (u32)(now_tsf - first_stage_tsf[slot]) >= stage_us)
+						do_pub = 1;
+				}
+				if (do_pub) {
+					u32 pt = prof_on ? wfo_hw_ns() : 0;
+					pe_tx_publish(mailbox, 16, local.tx_requests[slot]);
+					if (prof_on)
+						pe_prof_end(&prof->pe1.tx_publish, pt);
+					if (mailbox[RTL_AX_TX_PUBLISH_READ] == mailbox[RTL_AX_TX_PUBLISH_WRITE])
+						staged_arm[slot] = 0;
 				}
 			}
 		}
@@ -1249,6 +1384,8 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 				sample_now = wfo_hw_ns();
 				have_now = 1;
 				u32 dt = wfo_delta_ns(sample_now, t0);
+				if (prof_on)
+					pe_prof_record(&prof->pe1.pe1_loop, dt);
 				if (dt < PE_WIN_TARGET_NS)
 					win_busy += dt;
 			}
@@ -1267,11 +1404,11 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 		if (did_work) {
 			idle_polls = 0;
 			wfo_telemetry_sample(control, have_now ? sample_now : wfo_hw_ns(),
-					     &win_start, &prev_ns, &win_busy, &fallback_loops);
+					     &win_start, &hb_start, &prev_ns, &win_busy, &fallback_loops);
 		} else if (++idle_polls >= PE_PTP_POLL_DIV) {
 			idle_polls = 0;
 			wfo_telemetry_sample(control, wfo_hw_ns(),
-					     &win_start, &prev_ns, &win_busy, &fallback_loops);
+					     &win_start, &hb_start, &prev_ns, &win_busy, &fallback_loops);
 		}
 	}
 }

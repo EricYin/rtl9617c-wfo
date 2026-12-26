@@ -43,4 +43,11 @@ static inline unsigned int rtl_ax_amsdu_queue_timeout(unsigned int policy)
 {
 	return policy & RTL_AX_AMSDU_SHORT_TIMER ? 500 : 1000;
 }
+static inline unsigned int rtl_ax_amsdu_queue_timeout_mib(unsigned int policy,
+	unsigned int normal_us, unsigned int short_us)
+{
+	if (policy & RTL_AX_AMSDU_SHORT_TIMER)
+		return short_us ? short_us : 500U;
+	return normal_us ? normal_us : 1000U;
+}
 #endif

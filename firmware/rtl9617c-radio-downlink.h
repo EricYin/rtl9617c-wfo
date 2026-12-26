@@ -60,17 +60,59 @@ static void ni_peer_add(volatile u32 *mailbox, u8 *memory, u32 macid)
 	}
 }
 
-static void __attribute__((section(".rxq"), noinline)) ni_enqueue(
-	volatile u32 *mailbox, u8 *memory, u32 queue, u32 head, u32 tail, u32 count, u32 bytes, u32 now)
+static u32 __attribute__((section(".rxq"), noinline, minsize)) a4_db_tx_lookup(
+	u8 *tx_mem, u32 mac_lo, u32 mac_hi16)
 {
+	return rtl_ax_a4_db_tx_lookup(tx_mem, mac_lo, mac_hi16);
+}
+
+static inline void a4_db_tx_touch(u8 *tx_mem, u32 mac_lo, u32 mac_hi16)
+{
+	(void)a4_db_tx_lookup(tx_mem, mac_lo, mac_hi16);
+}
+
+static u32 __attribute__((section(".rxq"), noinline, minsize)) ni_is_pure_tcp_ack(
+	const u8 *ethernet, u32 length, u32 type, u32 opt)
+{
+	if (type == 8) {
+		if (length < 54 || ethernet[14] != 0x45 || ethernet[23] != 6)
+			return 0;
+		if ((ethernet[20] & 0x3f) || ethernet[21])
+			return 0;
+		u32 tot_len = ((u32)ethernet[16] << 8) | ethernet[17];
+		u32 tcp_hdr = (ethernet[46] >> 4) << 2;
+		return tcp_hdr >= 20 && tot_len == 20U + tcp_hdr &&
+		       tot_len <= length - 14U &&
+		       (ethernet[47] & 0x17U) == 0x10U;
+	}
+	if (type == 0xdd86 && (opt & RTL_AX_PE_TCP_ACK_IPV6)) {
+		if (length < 74 || (ethernet[14] >> 4) != 6 || ethernet[20] != 6)
+			return 0;
+		u32 pay_len = ((u32)ethernet[18] << 8) | ethernet[19];
+		u32 tcp_hdr = (ethernet[66] >> 4) << 2;
+		return tcp_hdr >= 20 && pay_len == tcp_hdr &&
+		       pay_len <= length - 54U &&
+		       (ethernet[67] & 0x17U) == 0x10U;
+	}
+	return 0;
+}
+
+static void __attribute__((section(".rxq"), noinline)) ni_enqueue(
+	volatile u32 *mailbox, u8 *memory, u32 queue, u32 head, u32 tail, u32 count, u32 bytes, u32 now, u32 flush_ack)
+{
+	const volatile struct rtl_ax_pe_mib *mib =
+		(const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB);
 	u32 *batch = (void *)(memory + RTL_AX_TX_AMSDU_QUEUES + queue * 16);
 	u32 policy = *(u32 *)(memory + RTL_AX_TX_PEER_AMSDU + (queue >> 3) * 4);
 	/* A timer persists across an early dequeue, as in the original SWQ.
 	 * An empty queue whose timer has fired starts a new interval. */
 	if (!batch[2] || (!*(u32 *)(memory + NI_TID_QUEUED + queue * 4) &&
-	    (u32)(now - batch[1]) >= rtl_ax_amsdu_queue_timeout(policy))) {
+	    (u32)(now - batch[1]) >= rtl_ax_amsdu_queue_timeout_mib(policy,
+		mib->amsdu_timeout_us, mib->amsdu_short_timeout_us))) {
 		batch[1] = now; batch[2] = 1;
 	}
+	if (flush_ack)
+		batch[3] = 1;
 	batch[0] += bytes;
 	u32 macid = queue >> 3, *old_tail = (void *)(pe_cached(memory) + NI_TID_TAIL + queue * 4);
 	/* Interior links were filled while gathering; terminate only the tail. */
@@ -132,8 +174,11 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_mc_receive(
 		goto pressure;
 	sync();
 	u32 busy = mb[RTL_AX_MC_BUSY];
+	const volatile struct rtl_ax_pe_mib *mib =
+		(const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB);
 	u32 targets[RTL_AX_MC_LIMIT], offsets[RTL_AX_MC_LIMIT];
-	u32 tid = rtl_ax_ethernet_tid(ethernet, length);
+	u32 tid = rtl_ax_ethernet_tid_map(ethernet, length, mib->tid_map, mib->force_tid);
+	u32 wmm_thresh = mib->swq_wmm_tid_thresh ? mib->swq_wmm_tid_thresh : (total_limit >> 3);
 	for (u32 i = 0; i < count; i++) {
 		u32 id = (ids >> (i * 8)) & 255;
 		reason = RTL_AX_MC_PEER_INVALID;
@@ -141,13 +186,15 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_mc_receive(
 		    !*(volatile u32 *)(memory + NI_PEER_ROUTE + id * 4) ||
 		    *(volatile u32 *)(memory + 0xe800 + id * 16))
 			goto pressure;
-		u32 qos = (*(u32 *)(memory + 0xd000 + id * 32 + 8) >> 16) & 63;
-		u32 queue = id * 8 + (qos == 26 ? tid : 0);
+		u32 hl = (*(u32 *)(memory + 0xd000 + id * 32 + 8) >> 16) & 63;
+		if (hl >= 30)
+			goto pressure;
+		u32 queue = id * 8 + (hl == 26 ? tid : 0);
 		/* PENDING includes unicast WPs awaiting TX reports. Bound the
 		 * actual software backlog instead, leaving room for NI bursts.
 		 */
 		reason = RTL_AX_MC_TID_FULL;
-		if (*(u32 *)(memory + NI_TID_QUEUED + queue * 4) >= (total_limit >> 3))
+		if (*(u32 *)(memory + NI_TID_QUEUED + queue * 4) >= wmm_thresh)
 			goto pressure;
 		targets[i] = queue;
 		if (!i) continue;
@@ -182,7 +229,7 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_mc_receive(
 		waiting[2] = now;
 		waiting[3] = now >> 32;
 		waiting[4] = generation;
-		ni_enqueue(mb, memory, targets[i], buffer, buffer, 1, length, (u32)now);
+		ni_enqueue(mb, memory, targets[i], buffer, buffer, 1, length, (u32)now, 0);
 	}
 	mb[RTL_AX_MC_COPIES] += count;
 	return count + 1;
@@ -210,16 +257,23 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(volatile u32 *ma
 	/* Stock ca_ni_rx_napi consumes a producer snapshot before publishing RD. */
 	u32 producer = ni[mailbox[114] / 4 + cos] & mask;
 	if (producer == consumer) return 0;
-	u32 count = 0, group = 0, head = 0, tail = 0, grouped = 0, group_bytes = 0;
+	const volatile struct rtl_ax_pe_mib *mib =
+		(const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB);
+	u32 count = 0, group = 0, head = 0, tail = 0, grouped = 0, group_bytes = 0, group_ack = 0;
 	u32 drop_head = 0, drop_tail = 0;
-	u32 cached_peer = 0, cached_low = 0, cached_high = 0, cached_qos = 0;
+	u32 cached_peer = 0, cached_low = 0, cached_high = 0, cached_wid = ~0U;
+	u32 cached_qos = 0, cached_a4_src = 0;
 	u32 flow_peer = 0, flow_low = 0, flow_high = 0, flow_packets = 0;
 	u32 fence = mailbox[171] & BIT(cos);
 	u32 target = *(u32 *)(memory + NI_EPP_RETIRE_TARGETS + cos * 4), crossed = 0;
 	/* PE1 owns queue counts; ARM changes EPP geometry only while paused. */
 	u32 queued = mailbox[38], epp = mailbox[25] + (cos << shift);
 	/* Bound queues proportionally to each radio's EQ pool (2496 5G / 1248 2.4G). */
-	u32 total_limit = mailbox[2] == 0xb2000000 ? 1024 : NI_PS_TOTAL_LIMIT;
+	u32 total_limit = mib->swq_total_limit ? mib->swq_total_limit :
+		(mailbox[2] == 0xb2000000 ? 1024U : NI_PS_TOTAL_LIMIT);
+	u32 tid_limit = mib->swq_tid_limit ? mib->swq_tid_limit : (total_limit >> 1);
+	u32 wmm_thresh = mib->swq_wmm_tid_thresh ? mib->swq_wmm_tid_thresh : (total_limit >> 3);
+	u32 tid_map = mib->tid_map, force_tid = mib->force_tid, tcp_ack_opt = mib->tcp_ack_opt;
 	sync();
 	/* Bound admission to one publish turn, amortizing the producer
 	 * snapshot and per-peer accounting without waiting for arrivals. */
@@ -235,6 +289,7 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(volatile u32 *ma
 		u32 descriptor = *(volatile u32 *)entry;
 		if ((descriptor & 0x50) != 0x50) break;
 		u32 buffer = descriptor & 0xffffff80, header, tid;
+		u32 wid = (entry[1] >> 14) & 63;
 		u32 length = ni_length(entry, buffer, &header, 0);
 		u8 *ethernet = uncached(buffer + RTL_QM_HEADROOM + header);
 		const u32 *prefix_read = (void *)((u32)ethernet & ~0x20000000U);
@@ -254,8 +309,8 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(volatile u32 *ma
 				if (grouped) {
 					queued += grouped;
 					ni_enqueue(mailbox, memory, group, head, tail,
-						   grouped, group_bytes, (u32)now);
-					grouped = 0; group_bytes = 0;
+						   grouped, group_bytes, (u32)now, group_ack);
+					grouped = 0; group_bytes = 0; group_ack = 0;
 				}
 				mc = ni_mc_receive(mailbox, memory, buffer, ethernet,
 						   length, header, now, total_limit);
@@ -278,28 +333,59 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(volatile u32 *ma
 			/* Cache only this batch's destination; admission can be revoked
 			 * asynchronously and must still be checked for every packet. */
 			if (cached_peer && low == cached_low && high == cached_high &&
+			    wid == cached_wid &&
 			    *(volatile u32 *)(memory + NI_PEER_ROUTE + cached_peer * 4)) {
 				macid = cached_peer; qos = cached_qos;
+				if (cached_a4_src == 1) mailbox[RTL_AX_TX_A4_WID_HITS]++;
+				else if (cached_a4_src == 2) mailbox[RTL_AX_TX_A4_DB_HITS]++;
 			} else {
-				u32 client_macid = 0;
-				for (u32 peer = 1; peer < 128; peer++) {
-					if (!*(u32 *)(memory + NI_PEER_ROUTE + peer * 4)) continue;
-					if (*(u32 *)(memory + 0xd000 + peer * 32 + 16) & BIT(23)) {
-						if (!client_macid) client_macid = peer;
-						continue;
-					}
-					const u32 *address = (const void *)(memory + 0xe400 + peer * 8);
-					if (address[0] == low && (address[1] & 65535) == high) {
-						macid = peer; break;
+				u32 a4_src = 0;
+				if (wid) {
+					u32 wid_macid = *(volatile u32 *)(memory + RTL_AX_TX_WIFI_A4_MACID + wid * 4);
+					if (wid_macid && wid_macid < 128 &&
+					    *(volatile u32 *)(memory + NI_PEER_ROUTE + wid_macid * 4)) {
+						macid = wid_macid;
+						a4_src = 1;
+						mailbox[RTL_AX_TX_A4_WID_HITS]++;
+						a4_db_tx_touch(memory, low, high);
 					}
 				}
-				/* Fall back to a routed STA VIF only when no local AP peer matched. */
-				if (!macid) macid = client_macid;
+				if (!macid) {
+					u32 client_macid = 0;
+					for (u32 peer = 1; peer < 128; peer++) {
+						if (!*(u32 *)(memory + NI_PEER_ROUTE + peer * 4)) continue;
+						if (*(u32 *)(memory + 0xd000 + peer * 32 + 16) & BIT(23)) {
+							if (!client_macid) client_macid = peer;
+							continue;
+						}
+						if (((*(u32 *)(memory + 0xd000 + peer * 32 + 8) >> 16) & 63) >= 30)
+							continue;
+						const u32 *address = (const void *)(memory + 0xe400 + peer * 8);
+						if (address[0] == low && (address[1] & 65535) == high) {
+							macid = peer; break;
+						}
+					}
+					if (!macid) {
+						u32 db_macid = a4_db_tx_lookup(memory, low, high);
+						if (db_macid && db_macid < 128 &&
+						    *(volatile u32 *)(memory + NI_PEER_ROUTE + db_macid * 4)) {
+							macid = db_macid;
+							a4_src = 2;
+							mailbox[RTL_AX_TX_A4_DB_HITS]++;
+						}
+					}
+					/* Fall back to a routed STA VIF only when no local AP peer matched. */
+					if (!macid) macid = client_macid;
+				}
 				/* QoS header shape is fixed for this admitted association.
 				 * ARM withdraws and drains the peer before MACID reuse;
 				 * authorization remains checked on every cache hit. */
-				if (macid) qos = ((*(u32 *)(memory + 0xd000 + macid * 32 + 8) >> 16) & 63) == 26;
-				cached_peer = macid; cached_low = low; cached_high = high; cached_qos = qos;
+				if (macid) {
+					u32 hl = (*(u32 *)(memory + 0xd000 + macid * 32 + 8) >> 16) & 63;
+					qos = hl == 26 || hl == 32;
+				}
+				cached_peer = macid; cached_low = low; cached_high = high;
+				cached_wid = wid; cached_qos = qos; cached_a4_src = a4_src;
 			}
 		}
 		if (!macid) {
@@ -317,18 +403,35 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(volatile u32 *ma
 				ethernet[12] | (u32)ethernet[13] << 8;
 		}
 		tid = 0;
-		if (macid && length >= 16 && qos) {
+		if (macid && qos) {
+			if (force_tid & RTL_AX_PE_FORCE_TID_EN) {
+				tid = force_tid & RTL_AX_PE_FORCE_TID_MASK;
+			} else if (length >= 16) {
+				u32 type = ether3 & 65535;
+				if (type == 8 || type == 0xdd86) {
+					u32 up = type == 8 ? ether3 >> 29 : (ether3 >> 17) & 7;
+					u32 map = tid_map ? tid_map : RTL_AX_PE_TID_MAP_DEFAULT;
+					tid = (map >> (up * 4)) & 7U;
+				} else tid = rtl_ax_ethernet_tid_map(ethernet, length, tid_map, 0);
+			}
+		}
+		u32 tcp_ack = 0;
+		if (macid && tcp_ack_opt && length >= 54 && length <= 128) {
 			u32 type = ether3 & 65535;
-			if (type == 8 || type == 0xdd86) {
-				u32 up = type == 8 ? ether3 >> 29 : (ether3 >> 17) & 7;
-				tid = up < 4 ? ((up + 1) >> 1) & 1 : up & 6;
-			} else tid = rtl_ax_ethernet_tid(ethernet, length);
+			if ((type == 8 || type == 0xdd86) &&
+			    ni_is_pure_tcp_ack(ethernet, length, type, tcp_ack_opt)) {
+				tcp_ack = 1;
+				if (qos && (tcp_ack_opt & RTL_AX_PE_TCP_ACK_TID_BOOST))
+					tid = (tcp_ack_opt >> RTL_AX_PE_TCP_ACK_TID_SHIFT) &
+					      RTL_AX_PE_TCP_ACK_TID_MASK;
+			}
 		}
 		u32 queue = macid * 8 + tid;
 		/* Link BIDs locally; update the shared peer/TID counts once per group. */
 		if (grouped && queue != group) {
 			queued += grouped;
-			ni_enqueue(mailbox, memory, group, head, tail, grouped, group_bytes, (u32)now); grouped = 0; group_bytes = 0;
+			ni_enqueue(mailbox, memory, group, head, tail, grouped, group_bytes, (u32)now, group_ack);
+			grouped = 0; group_bytes = 0; group_ack = 0;
 		}
 		/* Bound sleeping, quota-limited, and uncontended awake queues so
 		 * stalled/throttled peers cannot exhaust the radio's EQ pool.
@@ -344,19 +447,20 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(volatile u32 *ma
 				u32 tid_queued = *(u32 *)(memory + NI_TID_QUEUED + queue * 4) + grouped;
 				u32 quota = *(volatile u32 *)(memory + RTL_AX_TX_WMM_QUOTA);
 				u32 ac_index = macid * 4 + ni_tid_channels[tid];
-				if (quota && tid_queued >= (total_limit >> 3) &&
+				if (quota && tid_queued >= wmm_thresh &&
 				    *(u32 *)(memory + RTL_AX_TX_NI_AC_PENDING + ac_index * 4) +
 				    *(volatile u32 *)(memory + RTL_AX_TX_ARM_AC_PENDING + ac_index * 4) >= quota)
 					drop_reason = 2;
-				else if (tid_queued >= (total_limit >> 1) ||
+				else if (tid_queued >= tid_limit ||
 					 queued + grouped >= total_limit)
 					drop_reason = 3;
 			}
 			if (drop_reason) {
 				if (grouped) {
 					queued += grouped;
-					ni_enqueue(mailbox, memory, group, head, tail, grouped, group_bytes, (u32)now);
-					grouped = 0; group_bytes = 0;
+					ni_enqueue(mailbox, memory, group, head, tail,
+						   grouped, group_bytes, (u32)now, group_ack);
+					grouped = 0; group_bytes = 0; group_ack = 0;
 				}
 				if (drop_tail) *(u32 *)uncached(drop_tail) = buffer;
 				else drop_head = buffer;
@@ -390,10 +494,15 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(volatile u32 *ma
 			prefix[3] = 0xaaaa0000U | (body & 255) << 8 | body >> 8;
 			prefix[4] = 3;
 		}
+		u32 ack_flag = (tcp_ack && (tcp_ack_opt & RTL_AX_PE_TCP_ACK_BYPASS)) ? NI_TCP_ACK : 0;
+		if (ack_flag) {
+			((volatile struct rtl_ax_pe_prof *)(memory + RTL_AX_PE_PROF))->pe1.tcp_ack_fast_hits++;
+			group_ack = 1;
+		}
 		u32 *waiting = uncached(buffer);
 		/* The queue link becomes the MPDU ownership chain when selected. */
 		waiting[1] = length | header << 16 |
-			(macid && length > 1000 ? NI_PREFIX_READY : 0);
+			(macid && length > 1000 ? NI_PREFIX_READY : 0) | ack_flag;
 		waiting[2] = now; waiting[3] = now >> 32;
 		if (grouped) *(u32 *)uncached(tail) = buffer;
 		else { head = buffer; group = queue; }
@@ -401,7 +510,7 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(volatile u32 *ma
 		consumer = (consumer + 8) & mask;
 		if (fence && consumer == target) crossed = 1;
 	}
-	if (grouped) ni_enqueue(mailbox, memory, group, head, tail, grouped, group_bytes, (u32)now);
+	if (grouped) ni_enqueue(mailbox, memory, group, head, tail, grouped, group_bytes, (u32)now, group_ack);
 	if (drop_head) {
 		u32 id = RTL_AX_NI_DISCARD;
 		u32 *owners = (void *)(memory + RTL_AX_NI_OWNERS);
@@ -520,9 +629,15 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 			u32 num = policy >> 16 & 255;
 			if (!discard && !m2u && !asleep && num) {
 				u32 count = *(u32 *)(memory + NI_TID_QUEUED + queue * 4);
-				if (!batch[3] && !rtl_ax_amsdu_queue_ready(policy, count, batch[0])) {
+				if (!batch[3] && !(waiting[1] & NI_TCP_ACK) &&
+				    !rtl_ax_amsdu_queue_ready(policy, count, batch[0])) {
+					const volatile struct rtl_ax_pe_mib *mib =
+						(const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB);
 					u32 stamp = *(volatile u32 *)(mailbox[2] + 0xc438);
-					if (!batch[2] || (u32)(stamp - batch[1]) < rtl_ax_amsdu_queue_timeout(policy)) continue;
+					if (!batch[2] || (u32)(stamp - batch[1]) <
+					    rtl_ax_amsdu_queue_timeout_mib(policy,
+						mib->amsdu_timeout_us, mib->amsdu_short_timeout_us))
+						continue;
 					/* Keep expired tail frames eligible until the queue drains. */
 				}
 				if (policy & RTL_AX_AMSDU_BATCH) batch[3] = 1;
@@ -539,6 +654,7 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 				sync();
 				if ((peer_flags >> 24) != macid ||
 				    (peer_flags & (BIT(16) | BIT(23))) != BIT(16) ||
+				    (((peer[2] >> 16) & 63) >= 30) ||
 				    !rtl_ax_mc_current(memory, waiting[4]))
 					discard = 1;
 				if (discard && mailbox[47]) continue;
@@ -580,7 +696,8 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 					u32 next = next_buffer, body = length + 8;
 					u32 size = policy & 65535, max_big = num;
 					u32 selected = length, big = length > 1000;
-					if (!m2u && ((request[2] >> 16) & 63) == 26 &&
+					u32 hdr_len = (request[2] >> 16) & 63;
+					if (!m2u && (hdr_len == 26 || hdr_len == 32) &&
 					    !(request[3] & BIT(19))) {
 						u32 max_frames = rtl_ax_amsdu_queue_max_subframes(policy);
 						while (next && frames < max_frames) {
@@ -598,7 +715,7 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 					}
 					if (frames > 1) {
 						request[4] |= BIT(21);
-						request[2] = frames << 24 | 26U << 16 | (26 + body);
+						request[2] = frames << 24 | hdr_len << 16 | (hdr_len + body);
 						next_buffer = next;
 					}
 				}

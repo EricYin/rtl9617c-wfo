@@ -20,7 +20,8 @@ struct net_device;
 struct seq_file;
 struct sk_buff;
 
-#define RTL9617C_WFO_ABI_VERSION	0x00010001U
+#define RTL9617C_WFO_ABI_VERSION	0x00010002U
+#define RTL9617C_WFO_KEEP_HW_PN		U64_MAX
 #define RTL9617C_WFO_MAX_MACIDS		128U
 #define RTL9617C_WFO_MAX_TIDS		8U
 #define RTL9617C_WFO_MAX_VIFS		16U
@@ -75,6 +76,7 @@ struct rtl9617c_wfo_sta_caps {
 	u8 addr[ETH_ALEN];
 	u8 bssid[ETH_ALEN];
 	struct net_device *netdev;
+	bool use_4addr;
 	bool wme;
 	bool has_ht;
 	bool has_vht;
@@ -130,6 +132,8 @@ struct rtl9617c_wfo_rx_meta {
 	u32 pkt_size;
 	u8 ta[ETH_ALEN];
 	u8 bssid[ETH_ALEN];
+	bool has_a4_sa;
+	u8 a4_sa[ETH_ALEN];
 };
 
 typedef bool (*rtl9617c_wfo_txq_hold_fn)(void *wfo_ctx, u8 macid, u8 ac,
@@ -248,6 +252,8 @@ struct rtl9617c_wfo_backend_ops {
 			  const struct rtl9617c_wfo_sta_caps *caps,
 			  bool associated);
 	void (*sta_notify)(void *wfo_ctx, u8 macid, bool asleep);
+	void (*sta_set_4addr)(void *wfo_ctx, u8 macid,
+			      struct net_device *netdev, bool enabled);
 	void (*vif_up)(void *wfo_ctx, const struct rtl9617c_wfo_vif_info *vif);
 	void (*vif_down)(void *wfo_ctx,
 			 const struct rtl9617c_wfo_vif_info *vif);
@@ -257,9 +263,21 @@ struct rtl9617c_wfo_backend_ops {
 					int num_frames, bool is_uapsd,
 					bool more_data);
 	bool (*has_buffered_frames)(void *wfo_ctx, u8 macid, u16 tids);
+
+	/* G2: PE self-healing recovery orchestration */
+	void (*quiesce_for_reset)(void *wfo_ctx);
+	void (*halt_all_cores)(void);
+	void (*halt_and_reclaim)(void *wfo_ctx);
+	void (*restore_host_fallback)(void *wfo_ctx);
+
+	/* G7: Per-radio debugfs directory lifecycle */
+	void (*debugfs_init)(void *wfo_ctx, struct dentry *dir);
+	void (*debugfs_exit)(void *wfo_ctx);
 };
 
 int rtl9617c_wfo_register_backend(const struct rtl9617c_wfo_backend_ops *ops);
 void rtl9617c_wfo_unregister_backend(const struct rtl9617c_wfo_backend_ops *ops);
+int rtl9617c_wfo_recover_backend(const struct rtl9617c_wfo_backend_ops *ops,
+				 bool reattach);
 
 #endif /* _LINUX_RTL9617C_WFO_H */

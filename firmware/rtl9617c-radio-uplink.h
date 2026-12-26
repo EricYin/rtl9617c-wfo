@@ -81,6 +81,12 @@ static inline u32 __attribute__((always_inline)) rx_address_equal(const u8 *fram
 		!((((const struct packed_word *)(frame + 4))->value ^ address[1]) & 0xffff);
 }
 
+static u32 __attribute__((section(".rxq"), noinline, minsize)) a4_db_rx_hit(
+	u8 *tx_mem, const u8 *sa, u32 macid)
+{
+	return rtl_ax_a4_db_rx_hit(tx_mem, sa, macid);
+}
+
 static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_frame(
 	volatile u32 *mailbox, u8 *buffer, u8 **frame, u32 *length, u32 *station, u32 *prefix)
 {
@@ -94,7 +100,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_frame(
 	*length = 1;
 	u32 crypto = *(u32 *)(buffer + 16);
 	if (!(crypto & BIT(2)) || crypto & (BIT(1) | BIT(9) | BIT(10))) return 0;
-	u8 *data = rx_prefix(prefix, buffer + offset, 10);
+	u8 *data = rx_prefix(prefix, buffer + offset, 12);
 	u32 fc = data[0] | (u32)data[1] << 8;
 	/* Check the DS direction against the admitted peer after MACID lookup. */
 	if ((fc & 0x44ff) != 0x4088) return 0;
@@ -114,19 +120,21 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_frame(
 	u32 config = *(u32 *)(states + RX_PEER_CONFIG + macid * 4);
 	if (!(config & BIT(31))) return 0;
 	u32 client = !!(*(u32 *)(memory + 0xd000 + macid * 32 + 16) & BIT(23));
-	if ((fc & 0x0300) != (client ? 0x0200 : 0x0100)) return 0;
+	u32 a4 = !!(config & RTL_AX_RX_PEER_A4);
+	u32 expected_ds = a4 ? 0x0300 : (client ? 0x0200 : 0x0100);
+	if ((fc & 0x0300) != expected_ds) return 0;
 	u8 *peer = memory + 0xe400 + macid * 8;
 	const u32 *ap = (const u32 *)(memory + RTL_AX_TX_PEER_BSSID + macid * 8);
 	if (!(ap[0] | (ap[1] & 65535)) ||
 	    !rx_address_equal(data + 4, ap) ||
 	    !rx_address_equal(data + 10, (const u32 *)peer)) return 0;
-	u32 header = fc & 0x80 ? 26 : 24;
-	if (fc & 0x8000) header += 4;
+	u32 qos_off = a4 ? 30 : 24;
+	u32 header = (fc & 0x80 ? qos_off + 2 : qos_off) + ((fc & 0x8000) ? 4 : 0);
 	/* mac80211 handles PS transitions and trigger-enabled U-APSD frames. */
 	u32 sleeping = !!(fc & BIT(12));
 	u32 old_sleeping = !!*(u32 *)(memory + 0xe800 + macid * 16);
 	u32 trigger_tids = (config >> 16) & 255;
-	if (!client && (sleeping != old_sleeping || (sleeping && (trigger_tids & BIT(data[24] & 15))))) {
+	if (!client && (sleeping != old_sleeping || (sleeping && (trigger_tids & BIT(data[qos_off] & 15))))) {
 		mailbox[121]++;
 		return 0;
 	}
@@ -190,7 +198,7 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_cpu_epp_peak(volatile u
 }
 
 static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_epp_retry(
-	volatile u32 *mailbox, volatile u32 *ni, u32 write, u32 frames)
+	volatile u32 *mailbox, volatile u32 *ni, u32 write, u32 frames, u32 epp_gate)
 {
 	volatile u32 *vp = (void *)mailbox[88];
 	u32 read = mailbox[91];
@@ -201,7 +209,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_epp_retry(
 	mailbox[91] = read;
 	/* Sample EPP after VP completion. The batch snapshot can count
 	 * consumed descriptors both in flight and in the published EPPs. */
-	return rx_cpu_epp_peak(ni) + ((write - read) & RTL_AX_NI_TX_MASK) + frames <= RTL_QM_EPP_GATE;
+	return rx_cpu_epp_peak(ni) + ((write - read) & RTL_AX_NI_TX_MASK) + frames <= epp_gate;
 }
 
 /* PE0 keeps the latest PN/SN for one TID locally until it publishes the
@@ -241,15 +249,17 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 	volatile u32 *ni = (void *)0xb0000000;
 	if ((ni[0x2300 / 4] & (BIT(31) | BIT(13))) != (BIT(31) | BIT(13)) ||
 	    !(ni[0x38c4 / 4] & BIT(31))) return 0;
-	u32 prefix[10], sub_prefix[9];
+	u32 prefix[12], sub_prefix[9];
 	u8 *wire; u32 length = 0, macid;
 	u32 header = rx_frame(mailbox, buffer, &wire, &length, &macid, prefix);
 	if (!header) { if (length) mailbox[107]++; return 0; }
 	u8 *frame = (u8 *)prefix + ((u32)wire & 3);
-	u32 client = !!(frame[1] & 2);
-	u32 tid = frame[24] & 15, amsdu = frame[24] & 0x80;
+	u32 ds = frame[1] & 3, a4 = ds == 3, client = ds == 2;
+	u32 qc = frame[a4 ? 30 : 24];
+	u32 tid = qc & 15, amsdu = qc & 0x80;
 	u32 sequence = (frame[22] | (u32)frame[23] << 8) >> 4;
 	u8 *states = uncached(mailbox[106]);
+	u8 *tx_mem = uncached(mailbox[187]);
 	volatile u32 *state = (void *)(states + (macid * 16 + tid) * 32);
 	u8 *iv = frame + header, *data = wire + header + 8;
 	u32 pn_low = iv[0] | (u32)iv[1] << 8 | (u32)iv[4] << 16 | (u32)iv[5] << 24;
@@ -293,11 +303,17 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 	if (!amsdu) {
 		/* LLC + IPv4 + UDP is 36 bytes, producing a 42-byte NI frame. */
 		const u8 *destination = frame + (client ? 4 : 16);
+		const u8 *sa = frame + (a4 ? 24 : client ? 16 : 10);
 		if (body < 36 || body + 6 > 2048 || (destination[0] & 1) ||
 		    !rx_protocol(rx_prefix(sub_prefix, data, 5))) return 0;
+		if (a4 && ((sa[0] & 1) || mac_equal(sa, frame + 4) ||
+		    !a4_db_rx_hit(tx_mem, sa, macid))) {
+			mailbox[RTL_AX_RX_A4_MISS]++;
+			return 0;
+		}
 		u8 *addresses = (u8 *)plan[0].addresses;
 		header_copy(addresses, destination, 6);
-		header_copy(addresses + 6, frame + (client ? 16 : 10), 6);
+		header_copy(addresses + 6, sa, 6);
 		plan[0].range = (u32)(data - 6 - buffer) | (body + 6) << 16;
 	} else {
 		frames = 0;
@@ -310,8 +326,16 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 			u8 *sub = rx_prefix(sub_prefix, data + offset, 9);
 			u32 bytes = (u32)sub[12] << 8 | sub[13];
 			if (bytes < 36 || bytes + 6 > 2048 || bytes > body - offset - 14 || (sub[0] & 1) || !rx_protocol(sub + 14)) return 0;
-			/* Three-address STA receives sources behind the AP, addressed to self. */
-			if (client ? !mac_equal(sub, frame + 4) : !mac_equal(sub + 6, frame + 10)) return 0;
+			if (a4) {
+				if ((sub[6] & 1) || mac_equal(sub + 6, frame + 4) ||
+				    !a4_db_rx_hit(tx_mem, sub + 6, macid)) {
+					mailbox[RTL_AX_RX_A4_MISS]++;
+					return 0;
+				}
+			} else if (client ? !mac_equal(sub, frame + 4) : !mac_equal(sub + 6, frame + 10)) {
+				/* Three-address STA receives sources behind the AP, addressed to self. */
+				return 0;
+			}
 			plan[frames].addresses[0] = ((const struct packed_word *)sub)->value;
 			plan[frames].addresses[1] = ((const struct packed_word *)(sub + 4))->value;
 			plan[frames].addresses[2] = ((const struct packed_word *)(sub + 8))->value;
@@ -327,8 +351,11 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 		*reorder = ((macid * 16 + tid) << 12) | expected;
 		return 0;
 	}
-	if (rx_cpu_epp_peak(ni) + ((write - read) & RTL_AX_NI_TX_MASK) + frames > RTL_QM_EPP_GATE &&
-	    !rx_epp_retry(mailbox, ni, write, frames)) {
+	u8 *rx_mem = (u8 *)mailbox - MAILBOX_OFFSET;
+	u32 epp_gate = ((const volatile struct rtl_ax_pe_mib *)(rx_mem + RTL_AX_PE_MIB))->rx_epp_gate;
+	if (!epp_gate) epp_gate = RTL_QM_EPP_GATE;
+	if (rx_cpu_epp_peak(ni) + ((write - read) & RTL_AX_NI_TX_MASK) + frames > epp_gate &&
+	    !rx_epp_retry(mailbox, ni, write, frames, epp_gate)) {
 		mailbox[111]++;
 		return RX_NI_BUSY;
 	}
@@ -359,8 +386,9 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 	batch->rx_wd1 = *(u32 *)(buffer + 8);
 	batch->mpdus++; batch->msdus += frames;
 	batch->rx_bytes += length - 4; batch->ni_bytes += total_bytes;
-	(*(u32 *)((u8 *)mailbox - MAILBOX_OFFSET + RTL_AX_RX_PEER_BYTES + macid * 4)) += length - 4;
+	(*(u32 *)(rx_mem + RTL_AX_RX_PEER_BYTES + macid * 4)) += length - 4;
 	if (amsdu) mailbox[113]++;
+	if (a4) mailbox[RTL_AX_RX_A4_FRAMES] += frames;
 	/* The batch publishes PN/SN before ringing the NI doorbell. */
 	mailbox[90] = write + frames;
 	return RX_NI_PENDING | ((write + frames) & ~RX_NI_PENDING);
@@ -393,6 +421,11 @@ static inline u32 __attribute__((always_inline)) rx_reorder(
 	volatile u32 *mailbox, u8 *memory, u32 read, u32 order, struct rx_uplink_batch *batch,
 	const u32 *addresses)
 {
+	const volatile struct rtl_ax_pe_mib *mib =
+		(const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB);
+	u32 search_limit = mib->rx_reorder_search_limit ? mib->rx_reorder_search_limit : 16U;
+	u32 timeout_us = mib->rx_reorder_timeout_us ? mib->rx_reorder_timeout_us :
+		(mailbox[2] == 0xb2000000 ? 16000U : 4000U);
 	u32 write = mailbox[RTL_AX_RX_WORK_WRITE];
 	u32 *search = (void *)(memory + RTL_AX_RX_REORDER_SEARCH);
 	/* Reuse a scan only for the same capture head and BA expectation. */
@@ -406,7 +439,7 @@ static inline u32 __attribute__((always_inline)) rx_reorder(
 	sync();
 	/* Resume beyond this turn's budget; the original BA window is not16. */
 	for (u32 budget = 0;
-	     scan != write && budget < 16; scan = (scan + 1) & 255, budget++) {
+	     scan != write && budget < search_limit; scan = (scan + 1) & 255, budget++) {
 		u32 *status = (void *)(memory + RX_STATUS + scan * 4);
 		u32 hint = *status;
 		if ((hint & RX_NI_PENDING) || hint == RX_ARM_DONE) continue;
@@ -420,14 +453,14 @@ static inline u32 __attribute__((always_inline)) rx_reorder(
 		u8 *buffer = uncached(dma), *wire;
 		u32 wd = *(u32 *)(buffer + 4);
 		if (!rx_needs_arm_barrier(buffer, wd)) continue;
-		u32 prefix[10], bytes, macid;
+		u32 prefix[12], bytes, macid;
 		if (!rx_frame(mailbox, buffer, &wire, &bytes, &macid, prefix)) return 0;
 		u8 *frame = (u8 *)prefix + ((u32)wire & 3);
-		u32 same_tid = macid == (order >> 16) &&
-			(frame[24] & 15) == ((order >> 12) & 15);
+		u32 ftid = frame[(frame[1] & 3) == 3 ? 30 : 24] & 15;
+		u32 same_tid = macid == (order >> 16) && ftid == ((order >> 12) & 15);
 		u32 sequence = (frame[22] | (u32)frame[23] << 8) >> 4;
 		if (same_tid && sequence != (order & 4095)) {
-			*status = read << 23 | (macid << 16) | (frame[24] & 15) << 12 | sequence;
+			*status = read << 23 | (macid << 16) | ftid << 12 | sequence;
 			continue;
 		}
 		/* Each station/TID has independent reorder state. Commit an unrelated
@@ -456,11 +489,15 @@ static inline u32 __attribute__((always_inline)) rx_reorder(
 	/* Finish PE0's known capture batch before giving an SN gap to ARM.
 	 * A full work ring must fall back so ARM can release its head.
 	 * 2.4G HE20/HT20 air retries take longer than 5G HE160. */
-	return ((write + 1) & 255) != mailbox[RTL_AX_RX_WORK_READ] &&
-		(write != mailbox[RTL_AX_RX_WORK_WRITE] ||
-		 mailbox[81] != mailbox[RTL_AX_RX_HW_PRODUCER] ||
-		 (u32)(bar[0xc438 / 4] - search[2]) <
-		 (mailbox[2] == 0xb2000000 ? 16000 : 4000));
+	u32 expired = (u32)(bar[0xc438 / 4] - search[2]) >= timeout_us;
+	if (((write + 1) & 255) != mailbox[RTL_AX_RX_WORK_READ] &&
+	    (write != mailbox[RTL_AX_RX_WORK_WRITE] ||
+	     mailbox[81] != mailbox[RTL_AX_RX_HW_PRODUCER] ||
+	     !expired))
+		return 1;
+	if (expired)
+		((volatile struct rtl_ax_pe_prof *)(memory + RTL_AX_PE_PROF))->pe0.rx_reorder_expired++;
+	return 0;
 }
 
 static void __attribute__((noinline, minsize)) rx_status_poll(volatile u32 *mailbox)
@@ -486,7 +523,7 @@ static void __attribute__((noinline)) rx_completion_poll(volatile u32 *mailbox, 
 	rx_work_recycle(mailbox, memory, addresses);
 }
 
-void __attribute__((noinline)) pe_rxq(volatile u32 *mailbox, u32 budget, const u32 *addresses)
+static void __attribute__((noinline)) pe_rxq(volatile u32 *mailbox, u32 budget, const u32 *addresses)
 {
 	if (!mailbox[80]) return;
 	u8 *memory = (u8 *)mailbox - MAILBOX_OFFSET;
@@ -549,21 +586,6 @@ static void __attribute__((section(".rxq"), noinline)) pe_rxq_batch(volatile u32
 	rx_notify_done(mailbox);
 }
 
-/* rx_frame() never admits four-address data to NI. It can join the
- * ordered ARM queue without reading any peer state from the PE. */
-static inline u32 rx_arm_wds_data(const u8 *buffer, u32 wd)
-{
-	u32 info = *(const u32 *)buffer, written = info & 0x3fff;
-	u32 len = wd & 0x3fff;
-	u32 off = 4 + (wd & BIT(31) ? 32 : 16) + ((wd >> 14) & 3) * 2 +
-		((wd >> 28) & 7) * 16 + (wd & BIT(23) ? 4 : 0);
-
-	if ((wd & (15U << 24)) || (info & 0xc000) != 0xc000 ||
-	    written > RTL_AX_RXQ_BUFFER_BYTES || len < 30 || off + len > written)
-		return 0;
-	return (buffer[off] & 0x0c) == 0x08 && (buffer[off + 1] & 3) == 3;
-}
-
 /* Decide whether a PPDU_STAT report can be skipped while NI uplink is active.
  * Reports paired with an ARM-delivered management frame always pass through so
  * rtw89 populates scan/mgmt RSSI without touching per-MACID 8 ms clocks. */
@@ -592,9 +614,18 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_physts_skip(
 		(user & BIT(1)) && !(user & BIT(4));
 	u32 *last = (void *)(memory + RTL_AX_RX_PHYSTS_QUALIFIED_TSF +
 		macid * RTL_AX_RX_PHYSTS_CLOCKS * sizeof(u32));
+	u32 interval = ((const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB))->rx_physts_interval_us;
+	if (!interval) interval = RTL_AX_RX_PHYSTS_INTERVAL_US;
 
 	/* Occupancy <192 reserves room before any clock advances. */
-	return !rtl_ax_physts_admit(last, now, ra, cfo);
+	if ((last[0] && now - last[0] < interval) &&
+	    !(ra && (!last[1] || now - last[1] >= interval)) &&
+	    !(cfo && (!last[2] || now - last[2] >= interval)))
+		return 1;
+	last[0] = now;
+	if (ra) last[1] = now;
+	if (cfo) last[2] = now;
+	return 0;
 }
 
 /* Mirror rtw89_core_rx()'s pending management-frame queue per band once a
@@ -652,7 +683,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	u32 buffer_dma = addresses[id];
 	u8 *buffer = uncached(buffer_dma);
 	u32 wd = *(u32 *)(buffer + 4), type = (wd >> 24) & 15;
-	if (wait_for_arm && !rx_arm_wds_data(buffer, wd)) return 0;
+	if (wait_for_arm) return 0;
 	u32 physts_skip = type == 1 && !software_only && mailbox[88] && mailbox[93] ?
 		rx_physts_skip(mailbox, memory, buffer, wd) : 0;
 	u32 reorder = 0, owner = ((item & RTL_AX_RX_WORK_OLD) && type == 8) || physts_skip ?
@@ -660,7 +691,14 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	/* NI congestion retains the untouched head until the next completion
 	 * poll, rather than feeding the same congested path through ARM. */
 	if (owner == RX_NI_BUSY) return 0;
-	if (reorder && rx_reorder(mailbox, memory, read, reorder, batch, addresses)) return 0;
+	if (reorder) {
+		u32 prof_on = ((const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB))->prof_enable;
+		u32 pt0 = prof_on ? wfo_hw_ns() : 0;
+		u32 retry = rx_reorder(mailbox, memory, read, reorder, batch, addresses);
+		if (prof_on)
+			pe_prof_end(&((volatile struct rtl_ax_pe_prof *)(memory + RTL_AX_PE_PROF))->pe0.rx_reorder, pt0);
+		if (retry) return 0;
+	}
 	*(u32 *)(memory + RX_STATUS + read * 4) = owner;
 	if (!owner) {
 		u32 producer = mailbox[94];
