@@ -53,7 +53,7 @@ pe-entry.o: rtl9617c-radio-wd-entry.S Makefile
 pe-radio-rx.o: override PE_TX_CORE := 0
 pe-radio-tx.o: override PE_TX_CORE := 1
 $(addsuffix .o,$(IMAGES)): rtl9617c-radio-wd.c rtl9617c-radio-downlink.h rtl9617c-radio-uplink.h \
-         $(PE_INC)/rx-geometry.h $(PE_INC)/physts.h $(PE_INC)/tx-ownership.h \
+         $(PE_INC)/rx-geometry.h $(PE_INC)/rx-reorder.h $(PE_INC)/physts.h $(PE_INC)/tx-ownership.h \
          $(PE_INC)/traffic-flow.h $(PE_INC)/amsdu-queue.h $(PE_INC)/qos.h \
          $(PE_INC)/multicast.h $(PE_INC)/mib.h $(PE_INC)/a4-db.h $(QM_LAYOUT) Makefile
 	$(CLANG) $(CFLAGS) -DPE_TX_CORE=$(PE_TX_CORE) -c $< -o $@

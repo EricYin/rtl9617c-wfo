@@ -301,6 +301,8 @@ static void pe_probe_read_stats_locked(unsigned int core,
 			out->exc_status = get_unaligned_le32(ctrl + 32);
 			return;
 		}
+		if (out->running)
+			return;
 	}
 
 	if (core < 2) {
@@ -450,6 +452,62 @@ static void pe_probe_core_free(struct pe_probe *pe)
 		iounmap(pe->reset);
 }
 
+static bool pe_probe_dma_overlaps_atu(u64 start, u64 end)
+{
+	static const struct {
+		u64 base;
+		u64 len;
+	} atu_windows[] = {
+		{ 0x0fc00000ULL, 0x00010000ULL },
+		{ 0x10000000ULL, 0x00100000ULL },
+		{ 0x11000000ULL, 0x00100000ULL },
+		{ 0x12000000ULL, 0x00100000ULL },
+		{ 0x13000000ULL, 0x00100000ULL },
+		{ 0x1fc00000ULL, 0x00010000ULL },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(atu_windows); i++) {
+		if (start < atu_windows[i].base + atu_windows[i].len &&
+		    end > atu_windows[i].base)
+			return true;
+	}
+	return false;
+}
+
+static void *pe_probe_dma_alloc_safe(struct device *dev, size_t size,
+				     dma_addr_t *dma_out, size_t align)
+{
+	struct {
+		void *mem;
+		dma_addr_t dma;
+	} rejected[16];
+	unsigned int nrej = 0, i;
+	void *ret = NULL;
+
+	for (i = 0; i < ARRAY_SIZE(rejected); i++) {
+		dma_addr_t dma = 0;
+		void *mem = dma_alloc_coherent(dev, size, &dma, GFP_KERNEL);
+
+		if (!mem)
+			break;
+		if ((!align || IS_ALIGNED(dma, align)) &&
+		    (u64)dma + size >= (u64)dma &&
+		    (u64)dma + size <= 0x20000000ULL &&
+		    !pe_probe_dma_overlaps_atu(dma, (u64)dma + size)) {
+			*dma_out = dma;
+			ret = mem;
+			break;
+		}
+		rejected[nrej].mem = mem;
+		rejected[nrej].dma = dma;
+		nrej++;
+	}
+	for (i = 0; i < nrej; i++)
+		dma_free_coherent(dev, size, rejected[i].mem, rejected[i].dma);
+	return ret;
+}
+
 static int pe_probe_core_alloc(struct pe_probe *pe)
 {
 	unsigned int i, index;
@@ -508,15 +566,12 @@ static int pe_probe_core_alloc(struct pe_probe *pe)
 	ret = dma_coerce_mask_and_coherent(&pe->device->dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
-	pe->memory = dma_alloc_coherent(&pe->device->dev, PE_PROBE_BYTES,
-					&pe->dma, GFP_KERNEL);
-	if (!pe->memory)
+	pe->memory = pe_probe_dma_alloc_safe(&pe->device->dev, PE_PROBE_BYTES,
+					     &pe->dma, SZ_64K);
+	if (!pe->memory) {
+		pr_err("rtl9617c-pe-radio: PE%u failed to allocate safe 512M non-ATU engine DMA\n",
+		       pe->core);
 		return -ENOMEM;
-	if (!IS_ALIGNED(pe->dma, PE_PROBE_BYTES) ||
-	    (u64)pe->dma + PE_PROBE_BYTES > 0x20000000ULL) {
-		pr_err("rtl9617c-pe-radio: PE%u engine DMA %pad invalid align or exceeds 512M kseg1\n",
-		       pe->core, &pe->dma);
-		return -EINVAL;
 	}
 	memset(pe->memory, 0, PE_PROBE_BYTES);
 	return 0;
@@ -780,28 +835,17 @@ int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core)
 	pe->atu = pe_engine->atu;
 	pe->ram = pe_engine->ram;
 	pe->slot = slot;
-	pe->memory = dma_alloc_coherent(&pe->device->dev, ctx_bytes,
-					&pe->dma, GFP_KERNEL);
+	pe->memory = pe_probe_dma_alloc_safe(&pe->device->dev, ctx_bytes,
+					     &pe->dma, PAGE_SIZE);
 	if (!pe->memory) {
+		pr_err("rtl9617c-pe-radio: PE%u slot %u failed to allocate safe 512M non-ATU context DMA\n",
+		       core, slot);
 		if (new_engine) {
 			pe_probe_core_free(pe_engine);
 			kfree(pe_engine);
 		}
 		pe->device = NULL;
 		ret = -ENOMEM;
-		goto unlock_lifecycle;
-	}
-	if ((u64)pe->dma + ctx_bytes > 0x20000000ULL) {
-		pr_err("rtl9617c-pe-radio: PE%u slot %u DMA %pad exceeds 512M kseg1\n",
-		       core, slot, &pe->dma);
-		dma_free_coherent(&pe->device->dev, ctx_bytes, pe->memory, pe->dma);
-		pe->memory = NULL;
-		if (new_engine) {
-			pe_probe_core_free(pe_engine);
-			kfree(pe_engine);
-		}
-		pe->device = NULL;
-		ret = -EINVAL;
 		goto unlock_lifecycle;
 	}
 	memset(pe->memory, 0, ctx_bytes);
@@ -873,9 +917,10 @@ int pe_probe_start(struct pe_probe *pe)
 				   pe_engine->memory);
 		put_unaligned_le32(le32_to_cpu((__force __le32)program[1]) | (address & 0xffff),
 				   pe_engine->memory + 4);
-		put_unaligned_le32(le32_to_cpu((__force __le32)program[2]) |
-				   (((u32)pe_engine->dma | 0x80000000U) >> 16),
-				   pe_engine->memory + 8);
+		if (!(le32_to_cpu((__force __le32)program[2]) & 0xffffU))
+			put_unaligned_le32(le32_to_cpu((__force __le32)program[2]) |
+					   (((u32)pe_engine->dma | 0x80000000U) >> 16),
+					   pe_engine->memory + 8);
 		put_unaligned_le32(le32_to_cpu((__force __le32)program[0x380 / 4]) |
 				   (address >> 16),
 				   pe_engine->memory + 0x380);
@@ -915,6 +960,16 @@ int pe_probe_start(struct pe_probe *pe)
 			pe_engine->configured = false;
 			mutex_unlock(&pe_engine_lock);
 			goto unlock;
+		}
+		{
+			unsigned long fflags;
+
+			spin_lock_irqsave(&pe_fault_lock, fflags);
+			pe_last_exc_cause[pe->core] = 0;
+			pe_last_exc_epc[pe->core] = 0;
+			pe_last_exc_badvaddr[pe->core] = 0;
+			pe_last_exc_status[pe->core] = 0;
+			spin_unlock_irqrestore(&pe_fault_lock, fflags);
 		}
 		pr_info("rtl9617c-pe-radio: PE%u booted (%s, magic=%08x, dma=%pad)\n",
 			pe->core, image, status, &pe_engine->dma);
@@ -1049,7 +1104,6 @@ void pe_probe_halt_all(void)
 		if (pe_engines[core]) {
 			pe_probe_core_stop(pe_engines[core]);
 			pe_engines[core]->configured = false;
-			pe_engine_hw_dirty[core] = false;
 		}
 	}
 	mutex_unlock(&pe_engine_lock);
@@ -1093,9 +1147,9 @@ void pe_probe_force_halt_all(void)
 			pe_probe_reset(pe_engine, pe_engine->reset_mask);
 			writel(readl(pe_engine->ram) | BIT(5), pe_engine->ram);
 			readl(pe_engine->ram);
-			/* Preserve pe_engine->bar2_phys[0..1] across recovery. */
+			/* Preserve pe_engine->bar2_phys[0..1] and pe_engine_hw_dirty
+			 * so pe_probe_core_free() still restores saved ATU entries. */
 		}
-		pe_engine_hw_dirty[core] = false;
 		for (slot = 0; slot < 2; slot++) {
 			if (pe_slot_used[core][slot] && !pe_slot_owner[core][slot])
 				pe_slot_used[core][slot] = false;

@@ -168,8 +168,6 @@ enum wfo_sta_queue_mode {
 #define WFO_PE_TXQ_EXPEDITE		BIT(2)
 #define WFO_PE_TXQ_FLUSH		BIT(3)
 #define WFO_PE_HE160_TX_BATCH_US	300U
-#define WFO_PE_HE160_TX_RX_BATCH_US	800U
-#define WFO_PE_HE160_TX_BULK_RX_BATCH_US 1600U
 #define WFO_PE_HE160_TX_BATCH_FRAMES	8U
 #define WFO_PE_HE160_TX_BIDIR_BATCH_FRAMES 6U
 #define WFO_PE_HE160_TX_TAIL_BYTES	9500U
@@ -192,7 +190,7 @@ enum wfo_sta_queue_mode {
 #define WFO_PE_PS_TIMEOUT_SEC		10U
 #define WFO_PE_EDCA_BE_REG		0xc300U
 #define WFO_PE_EDCA_BK_REG		0xc304U
-#define WFO_PE_PRELOAD_MAX		4U
+#define WFO_PE_PRELOAD_MAX		6U
 #define WFO_PE_BFEE_MAX_STS		3U
 
 static const u32 wfo_pe_tx_indices[6] = {
@@ -229,6 +227,7 @@ struct wfo_pe_tx_slot {
 	dma_addr_t dma;
 	unsigned int bytes;
 	unsigned int id;
+	u32 peer_gen;
 	u8 ring;
 	u8 key_index;
 	u8 macid;
@@ -243,6 +242,7 @@ struct wfo_pe_shortcut_seen {
 	u32 frames;
 	u32 bytes;
 	u32 msdus;
+	u32 gen;
 };
 
 struct wfo_pe_traffic_peer {
@@ -347,6 +347,7 @@ struct wfo_mib_cfg {
 	u32 rx_reorder_search_limit;
 	u32 rx_physts_interval_us;
 	u32 rx_epp_gate;
+	u32 rx_reorder_ring;
 
 	/* Host-side tuning knobs */
 	bool amsdu_enable;
@@ -395,10 +396,12 @@ struct wfo_pe {
 	unsigned int tx_producer_ring[6];
 	bool tx_queues_stopped;
 	bool tx_paused;
+	bool tx_opened;
 	bool tx_clean_paused;
 	bool tx_credit_wake;
-	struct delayed_work credit_poll;
+	struct hrtimer credit_timer;
 	atomic_t txq_schedule;
+	spinlock_t txq_timer_lock;
 	struct tasklet_struct tx_tasklet;
 	struct hrtimer tx_batch_timer;
 	struct work_struct tx_batch_dispatch;
@@ -435,6 +438,7 @@ struct wfo_pe {
 	u16 a4_entries;
 	unsigned long a4_last_sweep_jiffies;
 	struct work_struct a4_sync_work;
+	bool a4_sync_stopped;
 
 	struct wfo_mib_cfg mib;
 	struct wfo_sta_ctrl sta_ctrl[RTL9617C_WFO_MAX_MACIDS];
@@ -469,6 +473,7 @@ struct wfo_pe {
 	struct wfo_pe_traffic_peer traffic[RTL9617C_WFO_MAX_MACIDS];
 	struct wfo_pe_traffic_wmm traffic_wmm;
 	unsigned int traffic_peer;
+	unsigned int preload_rebal_ticks;
 	bool traffic_busy;
 	u32 edca_be_saved;
 	bool edca_be_valid;
@@ -485,6 +490,8 @@ struct wfo_pe {
 	unsigned long ba_retry[RTL9617C_WFO_MAX_MACIDS][8];
 
 	u32 ac_pending[RTL9617C_WFO_MAX_MACIDS][4];
+	u32 peer_gen[RTL9617C_WFO_MAX_MACIDS];
+	u32 ac_tx_pkts[4];
 
 	spinlock_t lock;
 	struct mutex state_lock;
@@ -511,11 +518,13 @@ struct wfo_pe {
 	void *uplink_states;
 	dma_addr_t uplink_states_dma;
 	struct mutex uplink_lock;
+	struct hrtimer uplink_sync_timer;
 	u8 uplink_trigger_tids[RTL9617C_WFO_MAX_MACIDS];
 	u16 uplink_pending_tids[RTL9617C_WFO_MAX_MACIDS];
 	struct wfo_pe_shortcut_seen uplink_seen[RTL9617C_WFO_MAX_MACIDS][16];
 	u32 uplink_default_wifi_id;
 	u32 uplink_forwarded_seen;
+	u32 uplink_reorder_gen_seen;
 
 	struct device *ni_dev;
 	struct wfo_pe_ni_info ni_info;
@@ -684,6 +693,7 @@ static char wfo_last_reason[32] = "none";
 static bool wfo_hb_seeded[2];
 static u32 wfo_last_hb[2];
 static u8 wfo_slow_strikes[2];
+static u8 wfo_stall_strikes[2];
 static bool wfo_genl_registered;
 
 static const struct genl_multicast_group wfo_genl_mcgrps[] = {
@@ -880,6 +890,8 @@ static void wfo_watchdog_work_fn(struct work_struct *work)
 		WRITE_ONCE(wfo_hb_seeded[1], false);
 		WRITE_ONCE(wfo_slow_strikes[0], 0);
 		WRITE_ONCE(wfo_slow_strikes[1], 0);
+		WRITE_ONCE(wfo_stall_strikes[0], 0);
+		WRITE_ONCE(wfo_stall_strikes[1], 0);
 		goto rearm;
 	}
 
@@ -899,6 +911,7 @@ static void wfo_watchdog_work_fn(struct work_struct *work)
 		if (pe_probe_get_core_stats(core, &st) || !st.configured) {
 			WRITE_ONCE(wfo_hb_seeded[core], false);
 			WRITE_ONCE(wfo_slow_strikes[core], 0);
+			WRITE_ONCE(wfo_stall_strikes[core], 0);
 			continue;
 		}
 		if (st.fault) {
@@ -911,17 +924,24 @@ static void wfo_watchdog_work_fn(struct work_struct *work)
 			WRITE_ONCE(wfo_last_hb[core], st.heartbeat);
 			WRITE_ONCE(wfo_hb_seeded[core], true);
 			WRITE_ONCE(wfo_slow_strikes[core], 0);
+			WRITE_ONCE(wfo_stall_strikes[core], 0);
 			continue;
 		}
 		delta = st.heartbeat - READ_ONCE(wfo_last_hb[core]);
 		WRITE_ONCE(wfo_last_hb[core], st.heartbeat);
 		if (delta == 0) {
-			wfo_schedule_recovery(RTL9617C_WFO_EV_HANG, core,
-					      "hb_stall");
-			break;
+			u8 strikes = READ_ONCE(wfo_stall_strikes[core]) + 1;
+
+			WRITE_ONCE(wfo_stall_strikes[core], strikes);
+			if (strikes >= 2) {
+				wfo_schedule_recovery(RTL9617C_WFO_EV_HANG,
+						      core, "hb_stall");
+				break;
+			}
 		} else if (delta < 5U) {
 			u8 strikes = READ_ONCE(wfo_slow_strikes[core]) + 1;
 
+			WRITE_ONCE(wfo_stall_strikes[core], 0);
 			WRITE_ONCE(wfo_slow_strikes[core], strikes);
 			if (strikes >= 2) {
 				wfo_schedule_recovery(RTL9617C_WFO_EV_HANG,
@@ -929,6 +949,7 @@ static void wfo_watchdog_work_fn(struct work_struct *work)
 				break;
 			}
 		} else {
+			WRITE_ONCE(wfo_stall_strikes[core], 0);
 			WRITE_ONCE(wfo_slow_strikes[core], 0);
 		}
 	}
@@ -963,6 +984,8 @@ static void wfo_recover_work_fn(struct work_struct *work)
 	WRITE_ONCE(wfo_hb_seeded[1], false);
 	WRITE_ONCE(wfo_slow_strikes[0], 0);
 	WRITE_ONCE(wfo_slow_strikes[1], 0);
+	WRITE_ONCE(wfo_stall_strikes[0], 0);
+	WRITE_ONCE(wfo_stall_strikes[1], 0);
 
 	pr_err("rtl9617c-wfo: PE recovery triggered (event=%s core=%u reason=%s force_degrade=%u)\n",
 	       wfo_event_name(ev), core, reason, force_degrade);
@@ -1004,6 +1027,8 @@ static void wfo_recover_work_fn(struct work_struct *work)
 				WRITE_ONCE(wfo_hb_seeded[1], false);
 				WRITE_ONCE(wfo_slow_strikes[0], 0);
 				WRITE_ONCE(wfo_slow_strikes[1], 0);
+				WRITE_ONCE(wfo_stall_strikes[0], 0);
+				WRITE_ONCE(wfo_stall_strikes[1], 0);
 				pr_info("rtl9617c-wfo: PE recovery succeeded (attempt=%u/%u dur=%ums reason=%s)\n",
 					attempt, max_att, dur_ms, reason);
 				wfo_notify_event(RTL9617C_WFO_EV_RECOVERED,
@@ -1096,6 +1121,7 @@ static bool wfo_rx_event_ack(struct wfo_pe *pe)
 	if (gen == ack)
 		return false;
 	pe_rx_mb_write(pe, 264, gen);
+	dma_wmb();
 	return true;
 }
 
@@ -1105,6 +1131,7 @@ static irqreturn_t wfo_event_interrupt(int irq, void *context)
 
 	writel(0, wfo_event_soft);
 	readl(wfo_event_soft);
+	dma_rmb();
 	wfo_event_irqs++;
 	for (slot = 0; slot < 2; slot++) {
 		struct wfo_pe *pe = READ_ONCE(wfo_event_radios[slot]);
@@ -1116,8 +1143,10 @@ static irqreturn_t wfo_event_interrupt(int irq, void *context)
 		gen = pe_tx_mb_read(pe, 276);
 		ack = pe_tx_mb_read(pe, 264);
 		tx_event = gen != ack;
-		if (tx_event)
+		if (tx_event) {
 			pe_tx_mb_write(pe, 264, gen);
+			dma_wmb();
+		}
 		rx_event = wfo_rx_event_ack(pe);
 		if (rx_event || tx_event) {
 			if (wq_has_sleeper(&pe->wait))
@@ -1373,6 +1402,74 @@ static int wfo_tx_hw_configure(struct wfo_pe *pe)
 	return 0;
 }
 
+static bool wfo_dma_in_kseg1(dma_addr_t dma, size_t len)
+{
+	u64 end = (u64)dma + len;
+
+	return end >= (u64)dma && end <= 0x20000000ULL;
+}
+
+static void wfo_peer_netdev_set(struct wfo_pe *pe, unsigned int macid,
+				struct net_device *ndev)
+{
+	struct net_device *old;
+	unsigned long flags;
+
+	if (macid >= RTL9617C_WFO_MAX_MACIDS)
+		return;
+	if (ndev)
+		dev_hold(ndev);
+	spin_lock_irqsave(&pe->lock, flags);
+	old = pe->peer_netdev[macid];
+	pe->peer_netdev[macid] = ndev;
+	spin_unlock_irqrestore(&pe->lock, flags);
+	if (old)
+		dev_put(old);
+}
+
+static struct net_device *wfo_peer_netdev_get(struct wfo_pe *pe,
+					      unsigned int macid)
+{
+	struct net_device *ndev;
+	unsigned long flags;
+
+	if (macid >= RTL9617C_WFO_MAX_MACIDS)
+		return NULL;
+	spin_lock_irqsave(&pe->lock, flags);
+	ndev = pe->peer_netdev[macid];
+	if (ndev)
+		dev_hold(ndev);
+	spin_unlock_irqrestore(&pe->lock, flags);
+	return ndev;
+}
+
+static void wfo_peer_netdev_clear_all(struct wfo_pe *pe)
+{
+	unsigned int macid;
+
+	for (macid = 0; macid < RTL9617C_WFO_MAX_MACIDS; macid++)
+		wfo_peer_netdev_set(pe, macid, NULL);
+}
+
+static void wfo_uplink_states_free(struct wfo_pe *pe, bool dma_safe)
+{
+	void *u;
+	dma_addr_t u_dma;
+	unsigned long flags;
+
+	mutex_lock(&pe->uplink_lock);
+	spin_lock_irqsave(&pe->lock, flags);
+	u = pe->uplink_states;
+	u_dma = pe->uplink_states_dma;
+	pe->uplink_states = NULL;
+	pe->uplink_states_dma = 0;
+	spin_unlock_irqrestore(&pe->lock, flags);
+	mutex_unlock(&pe->uplink_lock);
+
+	if (u && dma_safe)
+		dma_free_coherent(pe->dma_device, SZ_128K, u, u_dma);
+}
+
 static void wfo_tx_dma_free(struct wfo_pe *pe)
 {
 	if (pe->tx_headers)
@@ -1397,7 +1494,10 @@ static int wfo_tx_dma_alloc(struct wfo_pe *pe)
 					  &pe->tx_pages_dma, GFP_KERNEL);
 	pe->tx_headers = dma_alloc_coherent(pe->dma_device, WFO_PE_TX_HEADERS,
 					    &pe->tx_headers_dma, GFP_KERNEL);
-	if (!pe->tx_ring || !pe->tx_pages || !pe->tx_headers) {
+	if (!pe->tx_ring || !pe->tx_pages || !pe->tx_headers ||
+	    !wfo_dma_in_kseg1(pe->tx_ring_dma, WFO_PE_TX_RING_BYTES) ||
+	    !wfo_dma_in_kseg1(pe->tx_pages_dma, WFO_PE_TX_WD_BYTES) ||
+	    !wfo_dma_in_kseg1(pe->tx_headers_dma, WFO_PE_TX_HEADERS)) {
 		wfo_tx_dma_free(pe);
 		return -ENOMEM;
 	}
@@ -1422,6 +1522,11 @@ static int wfo_rx_buffer_alloc(struct wfo_pe *pe, unsigned int bytes,
 	if (dma_mapping_error(pe->dma_device, dma)) {
 		kfree_skb(skb);
 		return -EIO;
+	}
+	if (!wfo_dma_in_kseg1(dma, bytes)) {
+		dma_unmap_single(pe->dma_device, dma, bytes, DMA_BIDIRECTIONAL);
+		kfree_skb(skb);
+		return -ENOMEM;
 	}
 	payload->data = skb->data;
 	payload->dma = dma;
@@ -1490,7 +1595,12 @@ static int wfo_rx_buffers_alloc(struct wfo_pe *pe)
 					     &pe->rpq_buffers_dma,
 					     GFP_KERNEL);
 	if (!pe->rx_addresses || !pe->rx_descriptors ||
-	    !pe->rpq_descriptors || !pe->rpq_buffers) {
+	    !pe->rpq_descriptors || !pe->rpq_buffers ||
+	    !wfo_dma_in_kseg1(pe->rx_addresses_dma,
+			      WFO_PE_RX_BUFFERS * sizeof(u32)) ||
+	    !wfo_dma_in_kseg1(pe->rx_descriptors_dma, WFO_PE_RX_ENTRIES * 8) ||
+	    !wfo_dma_in_kseg1(pe->rpq_descriptors_dma, WFO_PE_RX_ENTRIES * 8) ||
+	    !wfo_dma_in_kseg1(pe->rpq_buffers_dma, WFO_PE_FORWARD_BYTES)) {
 		wfo_rx_buffers_free(pe);
 		return -ENOMEM;
 	}
@@ -1789,6 +1899,7 @@ static void wfo_a4_sweep(struct wfo_pe *pe)
 					       pe->peer_a4[s->macid]) ?
 					      pe->peer_netdev[s->macid] : NULL;
 					if (dev) {
+						dev_hold(dev);
 						batch[n].dev = dev;
 						ether_addr_copy(batch[n].mac, s->mac);
 						batch[n].rx_changed = rx_ch;
@@ -1811,14 +1922,15 @@ static void wfo_a4_sweep(struct wfo_pe *pe)
 		}
 		spin_unlock_irqrestore(&pe->lock, flags);
 
-#if IS_ENABLED(CONFIG_BRIDGE)
 		for (unsigned int b = 0; b < n; b++) {
+#if IS_ENABLED(CONFIG_BRIDGE)
 			if (netif_is_bridge_port(batch[b].dev))
 				br_fdb_refresh_offload(batch[b].dev,
 						       batch[b].mac, 0,
 						       batch[b].rx_changed);
-		}
 #endif
+			dev_put(batch[b].dev);
+		}
 	}
 	rtnl_unlock();
 }
@@ -1835,6 +1947,9 @@ static void wfo_mib_init_defaults(struct wfo_pe *pe)
 	pe->mib.tx_wake = WFO_PE_TX_WAKE;
 	pe->mib.txreq_stop = WFO_PE_TX_REQ_STOP;
 	pe->mib.ps_timeout_sec = WFO_PE_PS_TIMEOUT_SEC;
+	pe->mib.tcp_ack_opt = RTL_AX_PE_TCP_ACK_BYPASS;
+	pe->mib.rx_reorder_timeout_us = 16000U;
+	pe->mib.rx_reorder_ring = 1U;
 	pe->mib.uplink_enable = true;
 	pe->mib.preload_max = WFO_PE_PRELOAD_MAX;
 	pe->mib.short_wd_en = true;
@@ -1874,6 +1989,7 @@ static void wfo_mib_write_mem(void *mem, const struct wfo_mib_cfg *cfg)
 	put_unaligned_le32(cfg->rx_reorder_search_limit, mib + 0x44);
 	put_unaligned_le32(cfg->rx_physts_interval_us, mib + 0x48);
 	put_unaligned_le32(cfg->rx_epp_gate, mib + 0x4c);
+	put_unaligned_le32(cfg->rx_reorder_ring, mib + 0x50);
 	dma_wmb();
 }
 
@@ -1940,6 +2056,10 @@ static void wfo_uplink_arm(struct wfo_pe *pe)
 		return;
 
 	mutex_lock(&pe->uplink_lock);
+	if (!pe->ni_active || !pe->rx.memory || !pe->uplink_states) {
+		mutex_unlock(&pe->uplink_lock);
+		return;
+	}
 	if (pe->dma_resetting) {
 		pe->uplink_rearm_pending = true;
 		mutex_unlock(&pe->uplink_lock);
@@ -2308,7 +2428,25 @@ static int wfo_ni_prepare(struct wfo_pe *pe)
 }
 
 #if defined(RTL9617C_WIFI_HAS_RECLAIM_CHAINS)
-static void wfo_ni_reclaim_buffers(struct wfo_pe *pe, bool include_swq)
+static unsigned int wfo_ni_reclaim_push(struct wfo_pe *pe, const u32 *heads,
+					unsigned int count)
+{
+#if defined(RTL9617C_WIFI_HAS_RECLAIM_CHAINS_SKIP)
+	u32 skip_dma = lower_32_bits(pe->tx.dma) + RTL_AX_MC_POOL;
+	void *skip_vaddr = (u8 *)pe->tx.memory + RTL_AX_MC_POOL;
+	size_t skip_len = RTL_AX_MC_SLOTS * RTL_AX_MC_STRIDE;
+
+	return rtl9617c_ni_wifi_radio_reclaim_chains_skip(pe->ni_dev, pe->slot,
+							  heads, count,
+							  skip_dma, skip_vaddr,
+							  skip_len);
+#else
+	return rtl9617c_ni_wifi_radio_reclaim_chains(pe->ni_dev, pe->slot,
+						     heads, count);
+#endif
+}
+
+static void wfo_ni_reclaim_buffers(struct wfo_pe *pe, bool clean_paused)
 {
 	u32 heads[64];
 	unsigned int n = 0, total = 0, i;
@@ -2333,43 +2471,35 @@ static void wfo_ni_reclaim_buffers(struct wfo_pe *pe, bool include_swq)
 		put_unaligned_le32(0, pe->tx.memory + RTL_AX_NI_OWNERS + i * 8 + 4);
 		heads[n++] = buf;
 		if (n == ARRAY_SIZE(heads)) {
-			total += rtl9617c_ni_wifi_radio_reclaim_chains(pe->ni_dev,
-								       pe->slot,
-								       heads, n);
+			total += wfo_ni_reclaim_push(pe, heads, n);
 			n = 0;
 		}
 	}
 
 	/*
-	 * Pass 2: NI_TID_HEAD (0x15000) is maintained via PE1's cached KSEG0
-	 * alias, so only walk it when PE1 cleanly flushed its D-cache before
-	 * stopping. Otherwise skip it to avoid pushing stale recycled BIDs.
+	 * Pass 2: Walk NI_TID_HEAD (0x15000) even after a hard PE1 hang (PE1 is
+	 * already halted/parked, and ni_qm deduplicates with reclaim_bm + strict
+	 * hop/pa_req bounds while skipping private RTL_AX_MC_POOL copy nodes).
 	 */
-	if (include_swq) {
-		for (i = 0; i < RTL9617C_WFO_MAX_MACIDS * RTL9617C_WFO_MAX_TIDS; i++) {
-			u32 head = get_unaligned_le32(pe->tx.memory +
-						      0x15000U + i * 4);
+	for (i = 0; i < RTL9617C_WFO_MAX_MACIDS * RTL9617C_WFO_MAX_TIDS; i++) {
+		u32 head = get_unaligned_le32(pe->tx.memory +
+					      0x15000U + i * 4);
 
-			if (!head)
-				continue;
-			put_unaligned_le32(0, pe->tx.memory + 0x15000U + i * 4);
-			heads[n++] = head;
-			if (n == ARRAY_SIZE(heads)) {
-				total += rtl9617c_ni_wifi_radio_reclaim_chains(pe->ni_dev,
-									       pe->slot,
-									       heads, n);
-				n = 0;
-			}
+		if (!head)
+			continue;
+		put_unaligned_le32(0, pe->tx.memory + 0x15000U + i * 4);
+		heads[n++] = head;
+		if (n == ARRAY_SIZE(heads)) {
+			total += wfo_ni_reclaim_push(pe, heads, n);
+			n = 0;
 		}
 	}
 	if (n)
-		total += rtl9617c_ni_wifi_radio_reclaim_chains(pe->ni_dev,
-							       pe->slot,
-							       heads, n);
+		total += wfo_ni_reclaim_push(pe, heads, n);
 	if (total)
 		dev_info(pe->host_dma_dev,
-			 "wfo radio%u reclaimed %u in-flight NI EQ buffers (swq=%u)\n",
-			 pe->slot, total, include_swq);
+			 "wfo radio%u reclaimed %u in-flight NI EQ buffers (clean=%u)\n",
+			 pe->slot, total, clean_paused);
 }
 #endif
 
@@ -2407,6 +2537,7 @@ static int wfo_tx_context_start(struct wfo_pe *pe)
 
 	pe->tx_command = 0;
 	pe->tx_producer = 0;
+	WRITE_ONCE(pe->tx_opened, false);
 	BUILD_BUG_ON(RTL_AX_TX_PEER_FLOWS + RTL9617C_WFO_MAX_MACIDS * 256 > RTL_AX_MC_TABLE);
 	BUILD_BUG_ON(RTL_AX_MC_CHANNELS & (RTL_AX_MC_CHANNELS - 1));
 	BUILD_BUG_ON(RTL_AX_MC_LIMIT > sizeof(u32));
@@ -2463,28 +2594,41 @@ static int wfo_rx_context_start(struct wfo_pe *pe)
 {
 	u8 *mailbox = pe_rx_mb(pe);
 	u8 *tx_mailbox = pe_tx_mb(pe);
-	bool mapped[WFO_PE_RX_BUFFERS] = {};
+	DECLARE_BITMAP(mapped, WFO_PE_RX_BUFFERS);
 	unsigned int i, idle = 0;
 	u32 status, count;
 	int ret;
 
+	bitmap_zero(mapped, WFO_PE_RX_BUFFERS);
 	pe->rx_command = 0;
 	pe_rx_mb_write(pe, 0, 0);
 	for (i = 0; i < WFO_PE_RX_ENTRIES; i++) {
-		put_unaligned_le32(pe->rx_slot_ids[i],
+		u32 slot_id = pe->rx_slot_ids[i];
+
+		put_unaligned_le32(slot_id,
 				   pe->rx.memory + RTL_AX_RX_SLOT_MAP + i * 4);
-		mapped[pe->rx_slot_ids[i]] = true;
+		if (slot_id < WFO_PE_RX_BUFFERS)
+			__set_bit(slot_id, mapped);
 	}
 	if (!pe->pool_initialized) {
 		memset(pe->rx.memory + RTL_AX_RX_NI_TAIL, 0, 16);
+		memset(pe->rx.memory + RTL_AX_RX_REORDER_STATE, 0,
+		       RTL_AX_RX_REORDER_STATE_BYTES);
+		memset(pe->rx.memory + RTL_AX_RX_REORDER_NI_Q, 0,
+		       RTL_AX_RX_REORDER_NI_Q_BYTES);
+		memset(pe->rx.memory + RTL_AX_RX_REORDER_STATS, 0,
+		       sizeof(struct rtl_ax_rx_reorder_stats));
 		for (i = 0; i < WFO_PE_RX_BUFFERS; i++)
-			if (!mapped[i])
+			if (!test_bit(i, mapped))
 				put_unaligned_le32(i, pe->rx.memory +
 						      RTL_AX_RX_IDLE_IDS +
 						      idle++ * 4);
 		put_unaligned_le32(idle, mailbox + RTL_AX_RX_IDLE_COUNT * 4);
 		pe->pool_initialized = true;
 	}
+	pe->uplink_reorder_gen_seen = get_unaligned_le32(
+		pe->rx.memory + RTL_AX_RX_REORDER_STATS +
+		offsetof(struct rtl_ax_rx_reorder_stats, sync_gen));
 	memset(pe->rx.memory + RTL_AX_RX_WORK_STATUS, 0, 0x800);
 	memset(pe->rx.memory + RTL_AX_RX_REORDER_SEARCH, 0, 12);
 	put_unaligned_le32(0, pe->rx.memory + RTL_AX_RX_MGMT_PPDU);
@@ -2590,6 +2734,64 @@ static void wfo_rx_tail_recycle(struct wfo_pe *pe)
 	}
 }
 
+static void wfo_rx_reorder_recycle(struct wfo_pe *pe)
+{
+	u8 *memory = pe->rx.memory;
+	struct rtl_ax_rx_reorder_hdr *hdr =
+		(struct rtl_ax_rx_reorder_hdr *)(memory + RTL_AX_RX_REORDER_STATE);
+	struct rtl_ax_rx_reorder_stream *streams =
+		(struct rtl_ax_rx_reorder_stream *)(hdr + 1);
+	struct rtl_ax_rx_reorder_ni_entry *ni_q =
+		(struct rtl_ax_rx_reorder_ni_entry *)(memory + RTL_AX_RX_REORDER_NI_Q);
+	struct rtl_ax_rx_reorder_stats *stats =
+		(struct rtl_ax_rx_reorder_stats *)(memory + RTL_AX_RX_REORDER_STATS);
+	u32 ni_read = pe_rx_mb_read(pe, 364);
+	u32 head, tail, sidx, slot, budget = RTL_AX_RX_REORDER_NI_RING;
+
+	dma_rmb();
+	for (sidx = 0; sidx < RTL_AX_RX_REORDER_STREAMS; sidx++) {
+		struct rtl_ax_rx_reorder_stream *s = &streams[sidx];
+
+		for (slot = 0; slot < RTL_AX_RX_REORDER_SLOTS; slot++) {
+			u16 val = get_unaligned_le16(&s->slots[slot]);
+
+			if (!val)
+				continue;
+			put_unaligned_le16(0, &s->slots[slot]);
+			if (val - 1U < WFO_PE_RX_BUFFERS)
+				wfo_rx_idle_put(pe, val - 1U);
+		}
+		put_unaligned_le32(0, &s->key);
+		put_unaligned_le32(0, &s->config);
+		put_unaligned_le32(0, &s->expected);
+		put_unaligned_le32(0, &s->held_count);
+		put_unaligned_le32(0, &s->wait_tsf);
+		put_unaligned_le32(0, &s->last_tsf);
+	}
+	put_unaligned_le32(0, &hdr->held_total);
+	put_unaligned_le32(0, &hdr->active_mask);
+	put_unaligned_le32(0, &hdr->held_mask);
+	put_unaligned_le32(0, &stats->held);
+
+	head = get_unaligned_le32(&hdr->ni_q_head);
+	tail = get_unaligned_le32(&hdr->ni_q_tail);
+	while (budget-- && head != tail) {
+		struct rtl_ax_rx_reorder_ni_entry *e =
+			&ni_q[head & RTL_AX_RX_REORDER_NI_MASK];
+		u32 id = get_unaligned_le32(&e->id);
+		u32 ni_end = get_unaligned_le32(&e->ni_end);
+
+		if ((s32)((ni_read - ni_end - 2U) << 1) < 0)
+			break;
+		if (id < WFO_PE_RX_BUFFERS)
+			wfo_rx_idle_put(pe, id);
+		head++;
+	}
+	put_unaligned_le32(head, &hdr->ni_q_head);
+	put_unaligned_le32(tail - head, &stats->ni_pending);
+	dma_wmb();
+}
+
 /* Must only run while PE0 is paused/stopped! */
 static void wfo_rx_work_recycle(struct wfo_pe *pe)
 {
@@ -2602,6 +2804,7 @@ static void wfo_rx_work_recycle(struct wfo_pe *pe)
 	unsigned int budget = WFO_PE_RX_ENTRIES;
 
 	wfo_rx_tail_recycle(pe);
+	wfo_rx_reorder_recycle(pe);
 	while (budget-- && read != process) {
 		u32 owner = get_unaligned_le32(memory + RTL_AX_RX_WORK_STATUS + read * 4);
 		u32 id = get_unaligned_le32(memory + RTL_AX_RX_WORK_IDS + read * 4) &
@@ -2617,6 +2820,8 @@ static void wfo_rx_work_recycle(struct wfo_pe *pe)
 				put_unaligned_le32(owner & 0x7fffffff,
 						   memory + RTL_AX_RX_NI_TAIL + i * 8 + 4);
 			}
+		} else if (owner == RTL_AX_RX_REORDER_HELD) {
+			/* Ownership moved to PE0 reorder ring; reclaimed above. */
 		} else if (id < WFO_PE_RX_BUFFERS) {
 			wfo_rx_idle_put(pe, id);
 		}
@@ -2643,21 +2848,50 @@ static bool wfo_uplink_publish(struct wfo_pe *pe, unsigned int macid,
 	put_unaligned_le32(((u32)pn[0] << 8) | pn[1], state + 8);
 	dma_wmb();
 	put_unaligned_le32(BIT(31) | next, state);
+	dma_wmb();
 	pe->uplink_pending_tids[macid] &= ~BIT(tid);
 	return true;
+}
+
+static enum hrtimer_restart wfo_uplink_sync_timer(struct hrtimer *timer)
+{
+	struct wfo_pe *pe = container_of(timer, struct wfo_pe,
+					 uplink_sync_timer);
+
+	if (READ_ONCE(pe->running) && READ_ONCE(pe->rx_owned))
+		wfo_pe_wake(pe);
+	return HRTIMER_NORESTART;
+}
+
+static inline bool wfo_uplink_sync_needed(struct wfo_pe *pe)
+{
+	u32 reorder_gen = get_unaligned_le32(
+		pe->rx.memory + RTL_AX_RX_REORDER_STATS +
+		offsetof(struct rtl_ax_rx_reorder_stats, sync_gen));
+
+	return pe_rx_mb_read(pe, 384) != READ_ONCE(pe->uplink_forwarded_seen) ||
+	       reorder_gen != READ_ONCE(pe->uplink_reorder_gen_seen);
 }
 
 static void wfo_uplink_sync(struct wfo_pe *pe)
 {
 	unsigned int macid, tid;
-	u32 forwarded;
+	u32 forwarded, reorder_gen;
 	bool changed, retry = false;
 
-	if (!pe->uplink_armed || !pe->uplink_states || !pe->rx.memory)
+	if (!pe->uplink_armed || !pe->rx.memory)
 		return;
 	mutex_lock(&pe->uplink_lock);
+	if (!pe->uplink_armed || !pe->uplink_states || !pe->rx.memory) {
+		mutex_unlock(&pe->uplink_lock);
+		return;
+	}
 	forwarded = pe_rx_mb_read(pe, 384);
-	changed = forwarded != pe->uplink_forwarded_seen;
+	reorder_gen = get_unaligned_le32(
+		pe->rx.memory + RTL_AX_RX_REORDER_STATS +
+		offsetof(struct rtl_ax_rx_reorder_stats, sync_gen));
+	changed = forwarded != pe->uplink_forwarded_seen ||
+		  reorder_gen != pe->uplink_reorder_gen_seen;
 	if (changed)
 		dma_rmb();
 	for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
@@ -2669,9 +2903,10 @@ static void wfo_uplink_sync(struct wfo_pe *pe)
 			u32 guard, snapshot[6], count, i;
 			u8 pn[6];
 
-			if (!changed || get_unaligned_le32(state + 12) == seen->frames)
-				goto resume;
 			guard = get_unaligned_le32(state + 24);
+			if (!changed || (get_unaligned_le32(state + 12) == seen->frames &&
+					 guard == seen->gen))
+				goto resume;
 			if (guard & 1) {
 				retry = true;
 				continue;
@@ -2685,8 +2920,10 @@ static void wfo_uplink_sync(struct wfo_pe *pe)
 				continue;
 			}
 			count = snapshot[3] - seen->frames;
-			if (!count)
+			if (!count && (guard == seen->gen || !(snapshot[0] & BIT(31)))) {
+				seen->gen = guard;
 				goto resume;
+			}
 			pn[0] = snapshot[2] >> 8;
 			pn[1] = snapshot[2];
 			pn[2] = snapshot[1] >> 24;
@@ -2714,6 +2951,7 @@ static void wfo_uplink_sync(struct wfo_pe *pe)
 			seen->frames = snapshot[3];
 			seen->bytes = snapshot[4];
 			seen->msdus = snapshot[5];
+			seen->gen = guard;
 resume:
 			if ((pe->uplink_pending_tids[macid] & BIT(tid)) &&
 			    (get_unaligned_le32(pe->uplink_states + 0x10000 + macid * 4) & BIT(31)))
@@ -2721,11 +2959,16 @@ resume:
 					retry = true;
 		}
 	}
-	if (!retry)
+	if (!retry) {
 		WRITE_ONCE(pe->uplink_forwarded_seen, forwarded);
+		WRITE_ONCE(pe->uplink_reorder_gen_seen, reorder_gen);
+	}
 	mutex_unlock(&pe->uplink_lock);
-	if (retry && READ_ONCE(pe->running))
-		queue_delayed_work_on(wfo_work_cpu(), system_wq, &pe->work, 1);
+	if (retry && READ_ONCE(pe->running) && READ_ONCE(pe->rx_owned) &&
+	    !hrtimer_active(&pe->uplink_sync_timer))
+		hrtimer_start(&pe->uplink_sync_timer,
+			      ns_to_ktime(1000U * NSEC_PER_USEC),
+			      HRTIMER_MODE_REL_SOFT);
 }
 
 static void wfo_uplink_seed(struct wfo_pe *pe,
@@ -2733,7 +2976,7 @@ static void wfo_uplink_seed(struct wfo_pe *pe,
 {
 	unsigned int macid, tid;
 
-	if (!pe->uplink_armed || !pe->uplink_states || !meta->is_wifi)
+	if (!pe->uplink_armed || !meta->is_wifi)
 		return;
 	if ((meta->fc & 0x00fc) == 0x0084) {
 		tid = meta->tid;
@@ -2751,6 +2994,8 @@ static void wfo_uplink_seed(struct wfo_pe *pe,
 		return;
 
 	mutex_lock(&pe->uplink_lock);
+	if (!pe->uplink_armed || !pe->uplink_states)
+		goto unlock;
 	for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
 		if (!pe->peer_has_key[macid] || !pe->peer_wifi_id[macid])
 			continue;
@@ -2771,8 +3016,10 @@ static void wfo_uplink_seed(struct wfo_pe *pe,
 		spin_unlock_irqrestore(&pe->lock, flags);
 	}
 	pe->uplink_pending_tids[macid] |= BIT(tid);
-	if (!wfo_uplink_publish(pe, macid, tid))
+	if (!wfo_uplink_publish(pe, macid, tid)) {
 		put_unaligned_le32(0, pe->uplink_states + (macid * 16 + tid) * 32);
+		dma_wmb();
+	}
 unlock:
 	mutex_unlock(&pe->uplink_lock);
 }
@@ -2786,8 +3033,7 @@ static void wfo_rx_deliver(struct wfo_pe *pe, unsigned int work)
 	dma_addr_t dma;
 	u8 *buffer;
 
-	if (pe->uplink_armed && pe->rx.memory &&
-	    pe_rx_mb_read(pe, 384) != READ_ONCE(pe->uplink_forwarded_seen))
+	if (pe->uplink_armed && pe->rx.memory && wfo_uplink_sync_needed(pe))
 		wfo_uplink_sync(pe);
 	item = get_unaligned_le32(pe->rx.memory + RTL_AX_RX_WORK_IDS + work * 4);
 	id = item & ~RTL_AX_RX_WORK_OLD;
@@ -2879,6 +3125,8 @@ static void wfo_tx_wake_check(struct wfo_pe *pe)
 {
 	unsigned int prev;
 	unsigned int wake_thresh = READ_ONCE(pe->mib.tx_wake) ?: WFO_PE_TX_WAKE;
+	unsigned long tflags;
+	bool kick;
 
 	if (!pe->tx_queues_stopped || !pe->running || pe->tx_paused ||
 	    pe->tx_occupied > wake_thresh ||
@@ -2889,24 +3137,33 @@ static void wfo_tx_wake_check(struct wfo_pe *pe)
 	pe->tx_queue_wakes++;
 	WRITE_ONCE(pe->tx_credit_wake, true);
 	pe->host_ops->wake_queues(pe->host_ctx);
+	spin_lock_irqsave(&pe->txq_timer_lock, tflags);
 	prev = atomic_fetch_or(WFO_PE_TXQ_OWNED | WFO_PE_TXQ_RERUN |
 			       WFO_PE_TXQ_FLUSH, &pe->txq_schedule);
-	if (!(prev & WFO_PE_TXQ_OWNED) ||
-	    hrtimer_try_to_cancel(&pe->tx_batch_timer) > 0)
+	kick = !(prev & WFO_PE_TXQ_OWNED) ||
+	       hrtimer_try_to_cancel(&pe->tx_batch_timer) > 0;
+	spin_unlock_irqrestore(&pe->txq_timer_lock, tflags);
+	if (kick)
 		wfo_tx_batch_kick(pe);
 }
 
-static void wfo_tx_credit_poll(struct work_struct *work)
+static enum hrtimer_restart wfo_tx_credit_timer(struct hrtimer *timer)
 {
-	struct wfo_pe *pe = container_of(to_delayed_work(work),
-					 struct wfo_pe, credit_poll);
+	struct wfo_pe *pe = container_of(timer, struct wfo_pe, credit_timer);
 	unsigned long flags;
+	bool rearm = false;
 
 	spin_lock_irqsave(&pe->lock, flags);
 	wfo_tx_wake_check(pe);
-	if (pe->tx_queues_stopped && pe->running && !pe->tx_paused)
-		schedule_delayed_work(&pe->credit_poll, 1);
+	if (pe->tx_queues_stopped && READ_ONCE(pe->running) && !pe->tx_paused)
+		rearm = true;
 	spin_unlock_irqrestore(&pe->lock, flags);
+
+	if (rearm) {
+		hrtimer_forward_now(timer, ns_to_ktime(500U * NSEC_PER_USEC));
+		return HRTIMER_RESTART;
+	}
+	return HRTIMER_NORESTART;
 }
 
 static void wfo_tx_stop_for_credit(struct wfo_pe *pe)
@@ -2916,8 +3173,11 @@ static void wfo_tx_stop_for_credit(struct wfo_pe *pe)
 	pe->tx_queues_stopped = true;
 	pe->tx_queue_stops++;
 	pe->host_ops->stop_queues(pe->host_ctx);
-	if (pe->tx_active)
-		schedule_delayed_work(&pe->credit_poll, 1);
+	if (READ_ONCE(pe->running) && pe->tx_active && !pe->tx_paused &&
+	    !hrtimer_active(&pe->credit_timer))
+		hrtimer_start(&pe->credit_timer,
+			      ns_to_ktime(500U * NSEC_PER_USEC),
+			      HRTIMER_MODE_REL_SOFT);
 }
 
 static void wfo_tx_unmap(struct wfo_pe *pe, const struct wfo_pe_tx_slot *slot)
@@ -2978,73 +3238,113 @@ static void wfo_tx_free_defer_list(struct list_head *free_list)
 	}
 }
 
+struct wfo_tx_comp_item {
+	struct wfo_pe_tx_slot slot;
+	__le16 seq;
+	u8 status;
+	bool polluted;
+	bool has_peer;
+	u8 peer_addr[ETH_ALEN];
+	u8 peer_bssid[ETH_ALEN];
+};
+
 static void wfo_tx_report(struct wfo_pe *pe, const u8 *buffer,
 			  unsigned int bytes)
 {
+	struct wfo_tx_comp_item items[16];
 	LIST_HEAD(free_list);
-	unsigned int offset;
+	unsigned int offset = 0;
 	unsigned long flags;
 	bool completed_any = false;
 
 	local_bh_disable();
-	for (offset = 0; offset + 4 <= bytes; offset += 4) {
-		u32 report = get_unaligned_le32(buffer + offset);
-		unsigned int id = (report >> 16) & 0xfff;
-		unsigned int status = (report >> 13) & 7;
-		unsigned int qsel = (report >> 8) & 31;
-		unsigned int ring = qsel < 8 ? (qsel & 3) :
-				    qsel == 0x12 ? 4 :
-				    qsel == 0x11 ? 5 : 6;
-		bool polluted = !!(report & BIT(31));
-		struct wfo_pe_tx_slot slot;
-		__le16 completed_seq = 0;
+	while (offset + 4 <= bytes) {
+		unsigned int n = 0, i;
+		bool ac_dirty = false;
 
-		if (id >= WFO_PE_TX_ENTRIES || ring >= 6)
-			continue;
 		spin_lock_irqsave(&pe->lock, flags);
-		if (!test_bit(id, pe->tx_pending) ||
-		    pe->tx_slots[id].ring != ring || !pe->tx_slots[id].skb) {
-			spin_unlock_irqrestore(&pe->lock, flags);
-			continue;
-		}
-		slot = pe->tx_slots[id];
-		if (slot.pe_sequence)
-			completed_seq = get_unaligned((__le16 *)(pe->tx_headers + id * 128 + 22));
-		pe->tx_slots[id].skb = NULL;
-		pe->tx_slots[id].mapping = NULL;
-		if (slot.quota_counted) {
-			if (pe->ac_pending[slot.macid][ring])
-				pe->ac_pending[slot.macid][ring]--;
-			put_unaligned_le32(pe->ac_pending[slot.macid][ring],
-					   pe->tx.memory + RTL_AX_TX_ARM_AC_PENDING +
-					   (slot.macid * 4 + ring) * 4);
-			dma_wmb();
-		}
-		__clear_bit(id, pe->tx_pending);
-		if (pe->tx_occupied)
-			pe->tx_occupied--;
-		pe->tx_completed++;
-		pe->tx_status_count[status & 7]++;
-		if (polluted)
-			pe->tx_polluted++;
-		if (status || polluted) {
-			pe->tx_last_fail_report = report;
-			pe->tx_last_fail_seq = le16_to_cpu(completed_seq) >> 4;
-		}
-		wfo_tx_wake_check(pe);
-		spin_unlock_irqrestore(&pe->lock, flags);
-		completed_any = true;
+		while (offset + 4 <= bytes && n < ARRAY_SIZE(items)) {
+			u32 report = get_unaligned_le32(buffer + offset);
+			unsigned int id = (report >> 16) & 0xfff;
+			unsigned int status = (report >> 13) & 7;
+			unsigned int qsel = (report >> 8) & 31;
+			unsigned int ring = qsel < 8 ? (qsel & 3) :
+					    qsel == 0x12 ? 4 :
+					    qsel == 0x11 ? 5 : 6;
+			bool polluted = !!(report & BIT(31));
+			struct wfo_tx_comp_item *it;
 
-		wfo_tx_unmap(pe, &slot);
-		pe->host_ops->complete_tx(pe->host_ctx, slot.skb, status,
-					  polluted, slot.firmware_rate,
-					  slot.macid,
-					  slot.macid && slot.macid < RTL9617C_WFO_MAX_MACIDS ?
-					  pe->peer_addr[slot.macid] : NULL,
-					  slot.macid && slot.macid < RTL9617C_WFO_MAX_MACIDS ?
-					  pe->peer_bssid[slot.macid] : NULL,
-					  completed_seq, slot.pe_sequence,
-					  &free_list);
+			offset += 4;
+			if (id >= WFO_PE_TX_ENTRIES || ring >= 6)
+				continue;
+			if (!test_bit(id, pe->tx_pending) ||
+			    pe->tx_slots[id].ring != ring ||
+			    !pe->tx_slots[id].skb)
+				continue;
+
+			it = &items[n++];
+			it->slot = pe->tx_slots[id];
+			it->status = status;
+			it->polluted = polluted;
+			it->seq = it->slot.pe_sequence ?
+				  get_unaligned((__le16 *)(pe->tx_headers + id * 128 + 22)) : 0;
+			if (it->slot.macid &&
+			    it->slot.macid < RTL9617C_WFO_MAX_MACIDS &&
+			    it->slot.peer_gen == pe->peer_gen[it->slot.macid]) {
+				it->has_peer = true;
+				ether_addr_copy(it->peer_addr,
+						pe->peer_addr[it->slot.macid]);
+				ether_addr_copy(it->peer_bssid,
+						pe->peer_bssid[it->slot.macid]);
+			} else {
+				it->has_peer = false;
+			}
+			pe->tx_slots[id].skb = NULL;
+			pe->tx_slots[id].mapping = NULL;
+			if (it->slot.quota_counted &&
+			    it->slot.peer_gen == pe->peer_gen[it->slot.macid]) {
+				if (pe->ac_pending[it->slot.macid][ring])
+					pe->ac_pending[it->slot.macid][ring]--;
+				if (pe->tx.memory) {
+					put_unaligned_le32(pe->ac_pending[it->slot.macid][ring],
+							   pe->tx.memory +
+							   RTL_AX_TX_ARM_AC_PENDING +
+							   (it->slot.macid * 4 + ring) * 4);
+					ac_dirty = true;
+				}
+			}
+			__clear_bit(id, pe->tx_pending);
+			if (pe->tx_occupied)
+				pe->tx_occupied--;
+			pe->tx_completed++;
+			pe->tx_status_count[status & 7]++;
+			if (polluted)
+				pe->tx_polluted++;
+			if (status || polluted) {
+				pe->tx_last_fail_report = report;
+				pe->tx_last_fail_seq = le16_to_cpu(it->seq) >> 4;
+			}
+		}
+		if (ac_dirty)
+			dma_wmb();
+		if (n)
+			wfo_tx_wake_check(pe);
+		spin_unlock_irqrestore(&pe->lock, flags);
+
+		for (i = 0; i < n; i++) {
+			struct wfo_tx_comp_item *it = &items[i];
+
+			completed_any = true;
+			wfo_tx_unmap(pe, &it->slot);
+			pe->host_ops->complete_tx(pe->host_ctx, it->slot.skb,
+						  it->status, it->polluted,
+						  it->slot.firmware_rate,
+						  it->slot.macid,
+						  it->has_peer ? it->peer_addr : NULL,
+						  it->has_peer ? it->peer_bssid : NULL,
+						  it->seq, it->slot.pe_sequence,
+						  &free_list);
+		}
 	}
 	if (!list_empty(&free_list))
 		wfo_tx_free_defer_list(&free_list);
@@ -3109,6 +3409,7 @@ static void wfo_rdu_sync(struct wfo_pe *pe)
 
 	if (!pe->rx.memory)
 		return;
+	dma_rmb();
 	spin_lock_irqsave(&pe->lock, flags);
 	for (i = 0; i < 2; i++)
 		pe->pe_rdu_seen[i] = pe_rx_mb_read(pe, (RTL_AX_RX_RDU + i) * 4);
@@ -3409,8 +3710,10 @@ static int wfo_mc_update(void *ctx, unsigned int channel,
 	}
 	if (!set->count || set->count > RTL_AX_MC_LIMIT ||
 	    !READ_ONCE(pe->running) || !READ_ONCE(pe->tx_active) ||
-	    !pe->ni_active || READ_ONCE(pe->dma_resetting) ||
-	    pe_tx_mb_read(pe, RTL_AX_MC_VERSION * 4) != RTL_AX_MC_ABI)
+	    !pe->ni_active || READ_ONCE(pe->dma_resetting))
+		goto out;
+	dma_rmb();
+	if (pe_tx_mb_read(pe, RTL_AX_MC_VERSION * 4) != RTL_AX_MC_ABI)
 		goto out;
 	key.source = set->key.source;
 	key.group = set->key.group;
@@ -3536,12 +3839,13 @@ static void wfo_route_peer(struct wfo_pe *pe, unsigned int macid, bool add)
 	    macid >= RTL9617C_WFO_MAX_MACIDS)
 		return;
 	wfo_mc_invalidate(pe, macid, &pe->mc_route_ready[macid]);
-	ndev = pe->peer_netdev[macid];
+	ndev = wfo_peer_netdev_get(pe, macid);
 	if (!ndev)
 		return;
 	if (!rtl9617c_ni_wifi_peer_route(pe->ni_dev, ndev, pe->peer_addr[macid],
 					 destination) && add)
 		smp_store_release(&pe->mc_route_ready[macid], true);
+	dev_put(ndev);
 #endif
 }
 
@@ -3565,8 +3869,10 @@ static int wfo_tx_pause(struct wfo_pe *pe)
 				acknowledged == pe_command,
 				10, 100000, false,
 				pe->tx.memory + PE_PROBE_MAILBOX + 16);
-	if (!ret)
+	if (!ret) {
 		pe->tx_command = pe_command;
+		WRITE_ONCE(pe->tx_opened, false);
+	}
 	return ret;
 }
 
@@ -3580,10 +3886,14 @@ static void wfo_tx_open(struct wfo_pe *pe)
 	pe->tx_command += 2;
 	pe_tx_mb_write(pe, 12, pe->tx_command | 1);
 	dma_wmb();
+	WRITE_ONCE(pe->tx_opened, true);
 	pe->tx_paused = false;
 	wfo_tx_wake_check(pe);
-	if (pe->tx_queues_stopped && pe->tx_active)
-		schedule_delayed_work(&pe->credit_poll, 1);
+	if (pe->tx_queues_stopped && READ_ONCE(pe->running) && pe->tx_active &&
+	    !hrtimer_active(&pe->credit_timer))
+		hrtimer_start(&pe->credit_timer,
+			      ns_to_ktime(500U * NSEC_PER_USEC),
+			      HRTIMER_MODE_REL_SOFT);
 	spin_unlock_irqrestore(&pe->lock, flags);
 }
 
@@ -3773,13 +4083,100 @@ static int wfo_rx_context_stop(struct wfo_pe *pe)
 	return pause_ret;
 }
 
-static void wfo_peer_tables_clear(struct wfo_pe *pe, unsigned int macid)
+static bool wfo_peer_ni_drained(struct wfo_pe *pe, unsigned int macid)
 {
 	unsigned int i;
 
+	if (!pe->tx.memory)
+		return true;
+	dma_rmb();
+	if (get_unaligned_le32(pe->tx.memory + 0x11800 + macid * 4))
+		return false;
+	for (i = 0; i < 8; i++)
+		if (get_unaligned_le32(pe->tx.memory + 0x18000 +
+				       (macid * 8 + i) * 4))
+			return false;
+	for (i = 0; i < 4; i++)
+		if (get_unaligned_le32(pe->tx.memory + RTL_AX_TX_NI_AC_PENDING +
+				       (macid * 4 + i) * 4))
+			return false;
+	return true;
+}
+
+static void wfo_peer_tables_clear(struct wfo_pe *pe, unsigned int macid)
+{
+	unsigned long flags;
+	unsigned int i;
+	bool paused_pe = false, live_pe;
+
+	/*
+	 * 1. Block new PE1/PE0 admissions and withdraw FE peer route FIRST so
+	 * PE1 never transmits unencrypted/stale-MAC frames and immediately
+	 * retires any queued NI_TID_HEAD buffers back to the NI EQ pool.
+	 */
 	wfo_mc_invalidate(pe, macid, &pe->mc_route_ready[macid]);
 	pe->mc_ap_peer[macid] = false;
 	pe->mc_key_ready[macid] = false;
+	if (pe->tx.memory) {
+		put_unaligned_le32(0, pe->tx.memory + 0x11a00 + macid * 4);
+		dma_wmb();
+	}
+	mutex_lock(&pe->uplink_lock);
+	if (pe->uplink_states) {
+		put_unaligned_le32(0, pe->uplink_states + 0x10000 + macid * 4);
+		put_unaligned_le32(0, pe->uplink_states + 0x10200 + macid * 4);
+		dma_wmb();
+	}
+	mutex_unlock(&pe->uplink_lock);
+	wfo_route_peer(pe, macid, false);
+
+	live_pe = READ_ONCE(pe->tx_active) && pe->tx.memory &&
+		  READ_ONCE(pe->tx_opened) && !in_atomic();
+	if (live_pe) {
+		bool wait_notified = false;
+		ktime_t deadline = ktime_add_ms(ktime_get(), 50);
+
+		if (!wfo_peer_ni_drained(pe, macid)) {
+			spin_lock_irqsave(&pe->lock, flags);
+			if (pe->tx.memory && READ_ONCE(pe->tx_active)) {
+				pe_tx_mb_write(pe, 312,
+					       pe_tx_mb_read(pe, 312) + 1);
+				dma_wmb();
+				wait_notified = true;
+			}
+			spin_unlock_irqrestore(&pe->lock, flags);
+			while (!wfo_peer_ni_drained(pe, macid) &&
+			       READ_ONCE(pe->running) &&
+			       READ_ONCE(pe->tx_active) &&
+			       ktime_before(ktime_get(), deadline))
+				usleep_range(50, 100);
+			if (wait_notified) {
+				spin_lock_irqsave(&pe->lock, flags);
+				if (pe->tx.memory && READ_ONCE(pe->tx_active)) {
+					u32 cur = pe_tx_mb_read(pe, 312);
+
+					if (cur > 0)
+						pe_tx_mb_write(pe, 312, cur - 1);
+					dma_wmb();
+				}
+				spin_unlock_irqrestore(&pe->lock, flags);
+			}
+		}
+
+		spin_lock_irqsave(&pe->lock, flags);
+		pe->tx_paused = true;
+		spin_unlock_irqrestore(&pe->lock, flags);
+
+		if (!wfo_tx_pause(pe)) {
+			paused_pe = true;
+		} else {
+			spin_lock_irqsave(&pe->lock, flags);
+			pe->tx_paused = false;
+			wfo_tx_wake_check(pe);
+			spin_unlock_irqrestore(&pe->lock, flags);
+		}
+	}
+
 	if (pe->tx.memory) {
 		memset(pe->tx.memory + 0x10000 + macid * 8 * 4, 0, 8 * 4);
 		memset(pe->tx.memory + 0xd000 + macid * 32, 0, 32);
@@ -3796,6 +4193,8 @@ static void wfo_peer_tables_clear(struct wfo_pe *pe, unsigned int macid)
 		put_unaligned_le32(0, pe->tx.memory + RTL_AX_TX_PEER_AMSDU + macid * 4);
 		memset(pe->tx.memory + RTL_AX_TX_PEER_FLOWS + macid * 256, 0, 256);
 		memset(pe->tx.memory + RTL_AX_TX_AMSDU_QUEUES + macid * 128, 0, 128);
+		memset(pe->tx.memory + RTL_AX_TX_NI_AC_PENDING + (macid * 4) * 4,
+		       0, 4 * 4);
 		for (i = 0; i < 4; i++)
 			put_unaligned_le32(0, pe->tx.memory +
 					   RTL_AX_TX_ARM_AC_PENDING +
@@ -3803,7 +4202,35 @@ static void wfo_peer_tables_clear(struct wfo_pe *pe, unsigned int macid)
 		put_unaligned_le32(0, pe->tx.memory + 0x11a00 + macid * 4);
 		dma_wmb();
 	}
+
+	spin_lock_irqsave(&pe->lock, flags);
+	pe->peer_gen[macid]++;
 	memset(pe->ac_pending[macid], 0, sizeof(pe->ac_pending[macid]));
+	pe->peer_is_sta[macid] = false;
+	eth_zero_addr(pe->peer_addr[macid]);
+	eth_zero_addr(pe->peer_bssid[macid]);
+	pe->peer_wifi_id[macid] = 0;
+	pe->peer_has_key[macid] = false;
+	pe->peer_keyidx[macid] = 0;
+	pe->peer_qos[macid] = false;
+	pe->peer_client[macid] = false;
+	pe->peer_asleep[macid] = false;
+	pe->peer_authorized[macid] = false;
+	pe->peer_preload[macid] = false;
+	WRITE_ONCE(pe->peer_short_wd[macid], false);
+	pe->peer_swd_capable[macid] = false;
+	WRITE_ONCE(pe->peer_a4[macid], false);
+	clear_bit(macid, pe->preload_peers);
+	pe->peer_offloaded[macid] = false;
+	pe->peer_rates[macid] = 0;
+	pe->peer_key_word[macid] = 0;
+	pe->peer_ampdu_density[macid] = 0;
+	pe->peer_bw[macid] = 0;
+	pe->peer_ra_rate[macid] = 0;
+	spin_unlock_irqrestore(&pe->lock, flags);
+
+	wfo_peer_netdev_set(pe, macid, NULL);
+	wfo_a4_wid_clear_macid(pe, macid);
 	memset(pe->tx_activity_seen[macid], 0, sizeof(pe->tx_activity_seen[macid]));
 	memset(pe->ba_retry[macid], 0, sizeof(pe->ba_retry[macid]));
 	memset(pe->peer_tx_ba[macid], 0, sizeof(pe->peer_tx_ba[macid]));
@@ -3820,29 +4247,9 @@ static void wfo_peer_tables_clear(struct wfo_pe *pe, unsigned int macid)
 	pe->ps_grant_deadline[macid] = 0;
 	pe->ps_grant_uapsd[macid] = false;
 	pe->ps_grant_tid[macid] = 0;
-	pe->peer_is_sta[macid] = false;
-	eth_zero_addr(pe->peer_addr[macid]);
-	eth_zero_addr(pe->peer_bssid[macid]);
-	pe->peer_netdev[macid] = NULL;
-	pe->peer_wifi_id[macid] = 0;
-	pe->peer_has_key[macid] = false;
-	pe->peer_keyidx[macid] = 0;
-	pe->peer_qos[macid] = false;
-	pe->peer_client[macid] = false;
-	pe->peer_asleep[macid] = false;
-	pe->peer_authorized[macid] = false;
-	wfo_a4_wid_clear_macid(pe, macid);
-	pe->peer_preload[macid] = false;
-	pe->peer_short_wd[macid] = false;
-	pe->peer_swd_capable[macid] = false;
-	WRITE_ONCE(pe->peer_a4[macid], false);
-	clear_bit(macid, pe->preload_peers);
-	pe->peer_offloaded[macid] = false;
-	pe->peer_rates[macid] = 0;
-	pe->peer_key_word[macid] = 0;
-	pe->peer_ampdu_density[macid] = 0;
-	pe->peer_bw[macid] = 0;
-	pe->peer_ra_rate[macid] = 0;
+
+	if (paused_pe)
+		wfo_tx_open(pe);
 }
 
 static u64 wfo_tsf(struct wfo_pe *pe)
@@ -3867,6 +4274,7 @@ static unsigned int wfo_peer_flows(struct wfo_pe *pe, unsigned int macid)
 
 	if (!READ_ONCE(pe->tx_active) || !pe->tx.memory)
 		return 0;
+	dma_rmb();
 	memcpy(flows, pe->tx.memory + RTL_AX_TX_PEER_FLOWS + macid * 256,
 	       sizeof(flows));
 	pe_now = wfo_tsf(pe);
@@ -3938,21 +4346,24 @@ static bool wfo_traffic_wmm_update(struct wfo_pe_traffic_wmm *w,
 		return w->enabled;
 	w->sample_ns = now_ns;
 	for (i = 0; i < 4; i++) {
-		streams += (u64)(u32)(ac[i] - w->ac_seen[i]) * 1000 >
-			   250 * elapsed_ms;
+		u32 pps_thresh = i >= 2 ? 20U : 200U;
+		u32 delta = (u32)(ac[i] - w->ac_seen[i]);
+
+		if (delta && (u64)delta * 1000ULL >= (u64)pps_thresh * elapsed_ms)
+			streams++;
 		w->ac_seen[i] = ac[i];
 	}
 	if (streams > 1) {
 		u64 hold_ms = w->hold_ms + elapsed_ms;
 
-		w->hold_ms = hold_ms >= 2500 ? 16500 : (u32)hold_ms;
+		w->hold_ms = hold_ms >= 400 ? 6400 : (u32)hold_ms;
 		if (streams > w->streams)
 			w->streams = streams;
 		w->enabled = true;
 	} else {
 		w->hold_ms = w->hold_ms > elapsed_ms ?
 			     w->hold_ms - (u32)elapsed_ms : 0;
-		if (w->hold_ms < 1500) {
+		if (w->hold_ms < 400) {
 			w->hold_ms = 0;
 			w->streams = 1;
 			w->enabled = false;
@@ -4069,7 +4480,10 @@ static void wfo_bfee_set_peer(struct wfo_pe *pe, unsigned int macid,
 		csi[id] = shared[id].rrsc ? wfo_bfee_encode(&shared[id]) :
 					    pe->bfee_default[id];
 	rrsc = shared[0].rrsc | shared[1].rrsc;
-	wfo_write32_set(pe, 0xcd88, BIT(28));
+	if (rrsc)
+		wfo_write32_set(pe, 0xcd88, BIT(28));
+	else
+		wfo_write32_clr(pe, 0xcd88, BIT(28));
 	wfo_write16(pe, 0xcd88, csi[0]);
 	wfo_write16(pe, 0xcd94, csi[1]);
 	wfo_write32(pe, 0xcd8c, rrsc ? rrsc : 0x29292911);
@@ -4078,14 +4492,51 @@ unlock:
 	mutex_unlock(&pe->uplink_lock);
 }
 
+static void wfo_bfee_restore_default(struct wfo_pe *pe)
+{
+	if (pe->chip != RTL9617C_WFO_CHIP_8852C)
+		return;
+	mutex_lock(&pe->uplink_lock);
+	if (pe->bfee_active) {
+		wfo_write32_clr(pe, 0xcd88, BIT(28));
+		wfo_write16(pe, 0xcd88, pe->bfee_default[0]);
+		wfo_write16(pe, 0xcd94, pe->bfee_default[1]);
+		wfo_write32(pe, 0xcd8c, 0x29292911);
+		pe->bfee_active = false;
+	}
+	memset(pe->bfee, 0, sizeof(pe->bfee));
+	mutex_unlock(&pe->uplink_lock);
+}
+
+static bool wfo_rate_is_low(u16 rate)
+{
+	if (!rate)
+		return false;
+	if (rate < 0x80)
+		return true;
+	if (rate < 0x100)
+		return (rate & 7U) <= 3U;
+	return (rate & 0xfU) <= 3U;
+}
+
+static bool wfo_rate_is_mid(u16 rate)
+{
+	unsigned int mcs;
+
+	if (rate < 0x80)
+		return false;
+	mcs = rate < 0x100 ? (rate & 7U) : (rate & 0xfU);
+	return mcs >= 4U && mcs <= 6U;
+}
+
 static bool wfo_traffic_high_rate(const struct wfo_pe_traffic_peer *p)
 {
 	u16 rate = p->rate;
 
-	return p->smooth_mode == 2 || rate == 0x8e || rate == 0x8f ||
+	return rate == 0x8e || rate == 0x8f ||
 	       (rate >= 0x117 && rate <= 0x119) ||
 	       (rate >= 0x197 && rate <= 0x19b) ||
-	       ((p->nss == 1 || (p->tx_kbits >> 10) > 300) &&
+	       ((p->nss == 1 || (p->smooth_tx >> 10) > 300) &&
 		(rate == 0x87 ||
 		 (rate >= 0x107 && rate <= 0x109) ||
 		 (rate >= 0x187 && rate <= 0x18b)));
@@ -4098,20 +4549,36 @@ static u16 wfo_traffic_amsdu_size(u8 num)
 
 static void wfo_traffic_amsdu(struct wfo_pe_traffic_peer *p)
 {
-	u32 tp = p->tx_kbits >> 10;
+	u32 tp = p->smooth_tx >> 10;
+	u8 cur = p->amsdu_num;
+	bool high = wfo_traffic_high_rate(p);
+	bool mid = wfo_rate_is_mid(p->rate);
 	u8 num;
 
-	if (p->bandwidth == 3 && tp > 1300)
+	if (p->smooth_mode == 2 && tp < 32)
+		num = 0;
+	else if (p->bandwidth == 3 &&
+		 (tp > 1300 || (cur >= 7 && tp > 1150)))
 		num = p->max_num <= 4 ? p->max_num : 7;
-	else if (!p->mode)
-		num = (p->he && p->band5g && (!p->rate || wfo_traffic_high_rate(p))) ?
-		      p->max_num : 0;
-	else if (tp > (p->band5g ? 600 : 300) || wfo_traffic_high_rate(p))
+	else if (!p->mode && !p->smooth_mode)
+		num = (p->he && p->band5g && (!p->rate || high)) ?
+		      p->max_num : (mid && p->max_num >= 2 ? 2 : 0);
+	else if (high ||
+		 tp > (p->band5g ? 600 : 300) ||
+		 (cur >= p->max_num && p->max_num > 2 &&
+		  tp > (p->band5g ? 500 : 240)))
 		num = p->max_num;
-	else if (tp > (p->band5g ? 300 : 100))
-		num = p->max_num / 2;
+	else if (tp > (p->band5g ? 300 : 100) ||
+		 (cur >= 4 && tp > (p->band5g ? 240 : 75)))
+		num = max_t(u8, p->max_num / 2, 2);
+	else if (mid ||
+		 tp > (p->band5g ? 64 : 32) ||
+		 (cur >= 2 && tp > (p->band5g ? 40 : 20)))
+		num = min_t(u8, p->max_num, 2);
 	else
 		num = 0;
+	if (num > p->max_num)
+		num = p->max_num;
 	if (num == 1)
 		num = 0;
 	p->amsdu_num = num;
@@ -4120,24 +4587,41 @@ static void wfo_traffic_amsdu(struct wfo_pe_traffic_peer *p)
 
 static u32 wfo_traffic_edca(const struct wfo_pe_traffic_peer *p, bool rx_ba,
 			    u16 rx_window, u8 flows, u8 channel_busy,
-			    bool *busy)
+			    unsigned int peers, bool any_low_rate,
+			    u32 saved_be, bool saved_valid, bool *busy)
 {
 	if (p->rx_kbits > 8192 && p->tx_kbits <= p->rx_kbits * 4)
 		return 0x642b;
-	if (p->tx_kbits <= 8192 && p->rx_kbits <= 8192)
-		return 0x003f642b;
-	if (!p->band5g || (p->vht && !p->he))
+	if (p->tx_kbits <= 8192 && p->rx_kbits <= 8192) {
+		*busy = false;
+		return saved_valid ? saved_be : 0x003f642b;
+	}
+	if (!p->band5g || (p->vht && !p->he)) {
+		if (peers > 1)
+			return 0x005e642b;
+		if (any_low_rate)
+			return 0x00bc642b;
 		return 0x0138641f;
+	}
 	if (p->bandwidth == 3 && (p->tx_kbits >> 10) > 1300) {
-		if (rx_ba && rx_window <= 64)
+		if (peers <= 1 && !any_low_rate && rx_ba && rx_window <= 64)
 			return 0x01786615;
+		if (any_low_rate)
+			return 0x005e642b;
 		return flows == 3 ? 0x00bc643f : 0x00bc863f;
 	}
-	*busy = channel_busy >= 10 || (*busy && channel_busy >= 8);
-	if (*busy)
+	*busy = channel_busy >= 35 || (*busy && channel_busy >= 28);
+	if (*busy) {
+		if (any_low_rate)
+			return 0x005e642b;
+		if (peers > 1)
+			return 0x00bc642b;
 		return 0x0138642b;
+	}
 	return p->bandwidth == 2 && flows == 1 ? 0x005e862b : 0x005e642b;
 }
+
+static void wfo_preload_rebalance(struct wfo_pe *pe);
 
 static void wfo_conf_tx(void *wfo_ctx, u16 ac, u32 val)
 {
@@ -4230,18 +4714,21 @@ static void wfo_traffic_work(struct work_struct *work)
 	unsigned int macid, tid, best = 0, peers = 0, previous = pe->traffic_peer;
 	unsigned int batch_us = WFO_PE_HE160_TX_BATCH_US;
 	unsigned int batch_frames = WFO_PE_HE160_TX_BATCH_FRAMES;
-	bool was_wmm = pe->traffic_wmm.enabled;
+	bool was_wmm = pe->traffic_wmm.enabled, any_low_rate = false;
 	u32 ac[4] = {};
 	u32 quota;
+	unsigned int i;
 
 	if (!READ_ONCE(pe->running) || !READ_ONCE(pe->tx_active))
 		return;
-	if (pe->uplink_armed && pe->rx.memory &&
-	    pe_rx_mb_read(pe, 384) != pe->uplink_forwarded_seen)
+	if (pe->uplink_armed && pe->rx.memory && wfo_uplink_sync_needed(pe))
 		wfo_uplink_sync(pe);
 	if (READ_ONCE(pe->a4_entries) &&
 	    time_after_eq(jiffies, pe->a4_last_sweep_jiffies + HZ))
 		wfo_a4_sweep(pe);
+	for (i = 0; i < 4; i++)
+		ac[i] = READ_ONCE(pe->ac_tx_pkts[i]);
+	dma_rmb();
 	for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
 		struct wfo_pe_traffic_peer *p = &pe->traffic[macid];
 		struct rtl9617c_wfo_sta_caps caps = {};
@@ -4278,6 +4765,8 @@ static void wfo_traffic_work(struct work_struct *work)
 			best = macid;
 		}
 		p->rate = pe->peer_ra_rate[macid];
+		if (throughput > 2048 && wfo_rate_is_low(p->rate))
+			any_low_rate = true;
 
 		if (pe->host_ops->get_sta_caps(pe->host_ctx,
 					       pe->peer_addr[macid],
@@ -4300,6 +4789,11 @@ static void wfo_traffic_work(struct work_struct *work)
 		}
 	}
 
+	if (pe->chip == RTL9617C_WFO_CHIP_8852C && ++pe->preload_rebal_ticks >= 20) {
+		pe->preload_rebal_ticks = 0;
+		wfo_preload_rebalance(pe);
+	}
+
 	wfo_traffic_wmm_update(&pe->traffic_wmm, ac, now_ns);
 	quota = READ_ONCE(pe->mib.wmm_quota) ?:
 		(pe->traffic_wmm.enabled ?
@@ -4318,27 +4812,27 @@ static void wfo_traffic_work(struct work_struct *work)
 
 	macid = peak && peak * 4 >= total ? best : 0;
 	WRITE_ONCE(pe->traffic_peer, macid);
-	if (macid && pe->traffic[macid].mode == 2) {
-		const struct wfo_pe_traffic_peer *peer = &pe->traffic[macid];
-
-		batch_us = WFO_PE_HE160_TX_RX_BATCH_US;
-		if (peers == 1 && !pe->traffic_wmm.enabled && peer->he &&
-		    peer->bandwidth == 3 && peer->rx_kbits > (1024U << 10))
-			batch_us = WFO_PE_HE160_TX_BULK_RX_BATCH_US;
-	}
+	if (macid && pe->traffic[macid].mode == 2 &&
+	    (pe->traffic[macid].smooth_tx >> 10) < 32)
+		batch_us = 150U;
 	if (macid && !pe->peer_client[macid] && !pe->traffic_wmm.enabled) {
 		struct wfo_pe_traffic_peer *peer = &pe->traffic[macid];
 		u16 window = pe->peer_rx_ba0[macid];
 		u8 cca = pe->host_ops->get_channel_busy(pe->host_ctx);
 		u32 edca = wfo_traffic_edca(peer, !!window, window,
 					    wfo_peer_flows(pe, macid),
-					    cca, &pe->traffic_busy);
+					    cca, peers, any_low_rate,
+					    pe->edca_be_saved,
+					    pe->edca_be_valid,
+					    &pe->traffic_busy);
 
 		if (pe->chip == RTL9617C_WFO_CHIP_8852C && peer->he &&
-		    peer->bandwidth == 3 && edca == 0x0138642b &&
+		    peer->bandwidth == 3 &&
+		    (edca == 0x0138642b || edca == 0x00bc642b) &&
 		    peer->tx_kbits > (100U << 10) &&
 		    peer->rx_kbits >= 1024) {
-			edca = 0x0138863f;
+			edca = (peers <= 1 && !any_low_rate) ?
+			       0x0138863f : 0x00bc863f;
 			batch_frames = WFO_PE_HE160_TX_BIDIR_BATCH_FRAMES;
 		}
 		if (wfo_read32(pe, WFO_PE_EDCA_BE_REG) != edca)
@@ -4539,6 +5033,8 @@ static int wfo_tx_request(void *wfo_ctx, struct sk_buff *skb,
 		return -EINVAL;
 	is_peer = macid && READ_ONCE(pe->peer_is_sta[macid]);
 	encap = tinfo->encap;
+	if (encap && (skb->len < ETH_HLEN || READ_ONCE(pe->peer_a4[macid])))
+		return -EOPNOTSUPP;
 	header = (void *)skb->data;
 	header_bytes = encap ? wfo_peer_hdr_bytes(pe, macid) :
 		       wfo_ieee80211_hdrlen(header->frame_control);
@@ -4607,8 +5103,9 @@ static int wfo_tx_request(void *wfo_ctx, struct sk_buff *skb,
 
 	max_addresses = WFO_PE_TX_WP_ADDRESS_MAX - (encap || pe_sequence);
 	if (pe->chip == RTL9617C_WFO_CHIP_8852C && !pe->checksum_enabled &&
-	    READ_ONCE(pe->peer_short_wd[macid]) && pe_sequence &&
-	    tinfo->agg_en && !tid && packet_bytes > 2300 &&
+	    READ_ONCE(pe->peer_short_wd[macid]) &&
+	    READ_ONCE(pe->peer_tx_ba[macid][0]) &&
+	    pe_sequence && tinfo->agg_en && !tid && packet_bytes > 2300 &&
 	    (rate_word & BIT(20)) && !(rate_word & BIT(22)) &&
 	    (!tinfo->sec_en || !tinfo->has_hw_key ||
 	     (tinfo->sec_pairwise_ccmp && !mcast)))
@@ -4628,6 +5125,11 @@ static int wfo_tx_request(void *wfo_ctx, struct sk_buff *skb,
 	spin_lock_irqsave(&pe->lock, flags);
 	if (!READ_ONCE(pe->running)) {
 		ret = -ENETDOWN;
+		goto unmap;
+	}
+	if (pe->tx_paused) {
+		wfo_tx_stop_for_credit(pe);
+		ret = -ENOSPC;
 		goto unmap;
 	}
 	id = find_first_zero_bit(pe->tx_pending, WFO_PE_TX_ENTRIES);
@@ -4712,7 +5214,9 @@ static int wfo_tx_request(void *wfo_ctx, struct sk_buff *skb,
 		memcpy(pe->tx_headers + id * 128, original_header,
 		       original_header_bytes);
 
-	if (encap && is_peer && !tid) {
+	if (encap && is_peer && !tid && !mcast && !tinfo->no_ack &&
+	    (!tinfo->sec_en ||
+	     (tinfo->sec_pairwise_ccmp && pe->peer_has_key[macid]))) {
 		memcpy(pe->tx.memory + 0xd000 + macid * 32, request, 32);
 		if (pe->peer_rates[macid] & BIT(31))
 			put_unaligned_le32(pe->peer_rates[macid] & ~BIT(31),
@@ -4720,6 +5224,7 @@ static int wfo_tx_request(void *wfo_ctx, struct sk_buff *skb,
 		if (!pe->peer_client[macid] && !READ_ONCE(pe->peer_a4[macid]))
 			memcpy(pe->tx.memory + 0xe400 + macid * 8,
 			       skb->data, ETH_ALEN);
+		dma_wmb();
 	}
 	if (!encap && is_peer && !tid && pe_sequence && (request_flags & BIT(16)) &&
 	    !READ_ONCE(pe->peer_a4[macid]) &&
@@ -4749,6 +5254,7 @@ static int wfo_tx_request(void *wfo_ctx, struct sk_buff *skb,
 	memcpy(pe->tx.memory + 0x4000 + pe->tx_producer * 128, request,
 	       rtl_ax_tx_req_words(segments) * sizeof(*request));
 	slot.id = id;
+	slot.peer_gen = pe->peer_gen[macid];
 	slot.ring = ring;
 	slot.pe_sequence = pe_sequence;
 	slot.macid = macid;
@@ -4764,6 +5270,7 @@ static int wfo_tx_request(void *wfo_ctx, struct sk_buff *skb,
 		put_unaligned_le32(pe->ac_pending[macid][ring],
 				   pe->tx.memory + RTL_AX_TX_ARM_AC_PENDING +
 				   (macid * 4 + ring) * 4);
+		pe->ac_tx_pkts[ring] += data_packets;
 	}
 	pe->tx_slots[id] = slot;
 	__set_bit(id, pe->tx_pending);
@@ -4821,6 +5328,10 @@ static bool wfo_txq_should_hold(void *wfo_ctx, u8 macid, u8 ac, u8 tid)
 		return !tid && ac == WFO_AC_BE &&
 		       READ_ONCE(pe->peer_is_sta[macid]) &&
 		       READ_ONCE(pe->peer_tx_ba[macid][0]);
+	/* Bypass ARM tail-hold for reverse TCP ACKs during pure UL. */
+	if (READ_ONCE(pe->traffic[macid].mode) == 2 &&
+	    (READ_ONCE(pe->traffic[macid].smooth_tx) >> 10) < 32)
+		return false;
 	return !tid && ac == WFO_AC_BE && pe->slot == 0 &&
 	       READ_ONCE(pe->peer_is_sta[macid]) &&
 	       READ_ONCE(pe->peer_bw[macid]) == RTL9617C_WFO_BW_160 &&
@@ -4831,6 +5342,7 @@ static void wfo_tx_queues(struct tasklet_struct *tasklet)
 {
 	struct wfo_pe *pe = from_tasklet(pe, tasklet, tx_tasklet);
 	unsigned int flags;
+	unsigned long tflags;
 	bool flush_tail, rearm_tail = false;
 
 	flags = atomic_fetch_andnot(WFO_PE_TXQ_RERUN | WFO_PE_TXQ_EXPEDITE |
@@ -4851,40 +5363,54 @@ static void wfo_tx_queues(struct tasklet_struct *tasklet)
 				 READ_ONCE(pe->mib.tail_bytes),
 				 wfo_txq_should_hold, pe, &rearm_tail);
 
+	spin_lock_irqsave(&pe->txq_timer_lock, tflags);
 	if (rearm_tail && !pe->tx_tail_deadline)
 		pe->tx_tail_deadline = ktime_add_us(ktime_get(),
 			READ_ONCE(pe->tx_batch_us) ?: WFO_PE_HE160_TX_BATCH_US);
 	else if (!rearm_tail)
 		pe->tx_tail_deadline = 0;
 	if (rearm_tail && READ_ONCE(pe->running) &&
+	    READ_ONCE(pe->tx_active) && !READ_ONCE(pe->tx_queues_stopped) &&
 	    !(atomic_read(&pe->txq_schedule) &
-	      (WFO_PE_TXQ_EXPEDITE | WFO_PE_TXQ_FLUSH)) &&
-	    !hrtimer_active(&pe->tx_batch_timer)) {
+	      (WFO_PE_TXQ_EXPEDITE | WFO_PE_TXQ_FLUSH))) {
 		ktime_t remaining = ktime_sub(pe->tx_tail_deadline, ktime_get());
 
 		if (remaining <= 0) {
-			atomic_or(WFO_PE_TXQ_RERUN | WFO_PE_TXQ_EXPEDITE,
+			atomic_or(WFO_PE_TXQ_RERUN | WFO_PE_TXQ_FLUSH,
 				  &pe->txq_schedule);
-		} else {
-			WRITE_ONCE(pe->tx_batch_cpu,
-				   READ_ONCE(pe->traffic_peer) &&
-				   READ_ONCE(pe->traffic[READ_ONCE(pe->traffic_peer)].mode) == 1 &&
-				   cpu_online(WFO_PE_HE160_TX_BATCH_ALT_CPU) ?
-				   WFO_PE_HE160_TX_BATCH_ALT_CPU :
-				   WFO_PE_HE160_TX_BATCH_CPU);
-			hrtimer_start(&pe->tx_batch_timer, remaining,
-				      HRTIMER_MODE_REL_PINNED_SOFT);
+			spin_unlock_irqrestore(&pe->txq_timer_lock, tflags);
+			tasklet_schedule(&pe->tx_tasklet);
+			return;
 		}
+		/* Keep WFO_PE_TXQ_OWNED held while tx_batch_timer is armed so
+		 * concurrent wake_tx_queue calls cannot overwrite/extend
+		 * pe->tx_tail_deadline. */
+		atomic_andnot(WFO_PE_TXQ_RERUN, &pe->txq_schedule);
+		WRITE_ONCE(pe->tx_batch_cpu,
+			   READ_ONCE(pe->traffic_peer) &&
+			   READ_ONCE(pe->traffic[READ_ONCE(pe->traffic_peer)].mode) == 1 &&
+			   cpu_online(WFO_PE_HE160_TX_BATCH_ALT_CPU) ?
+			   WFO_PE_HE160_TX_BATCH_ALT_CPU :
+			   WFO_PE_HE160_TX_BATCH_CPU);
+		hrtimer_start(&pe->tx_batch_timer, remaining,
+			      HRTIMER_MODE_REL_PINNED_SOFT);
+		spin_unlock_irqrestore(&pe->txq_timer_lock, tflags);
+		return;
 	}
+	spin_unlock_irqrestore(&pe->txq_timer_lock, tflags);
 complete:
-	smp_mb__before_atomic();
+	spin_lock_irqsave(&pe->txq_timer_lock, tflags);
 	if ((atomic_fetch_andnot(WFO_PE_TXQ_OWNED, &pe->txq_schedule) &
 	     WFO_PE_TXQ_RERUN) &&
 	    READ_ONCE(pe->running) && READ_ONCE(pe->tx_active) &&
 	    !READ_ONCE(pe->tx_queues_stopped) &&
 	    !(atomic_fetch_or(WFO_PE_TXQ_OWNED, &pe->txq_schedule) &
-	      WFO_PE_TXQ_OWNED))
+	      WFO_PE_TXQ_OWNED)) {
+		spin_unlock_irqrestore(&pe->txq_timer_lock, tflags);
 		tasklet_schedule(&pe->tx_tasklet);
+		return;
+	}
+	spin_unlock_irqrestore(&pe->txq_timer_lock, tflags);
 }
 
 static void wfo_tx_batch_dispatch(struct work_struct *work)
@@ -4923,19 +5449,29 @@ static bool wfo_wake_tx_queue(void *wfo_ctx, u8 macid, u8 ac, u8 tid,
 {
 	struct wfo_pe *pe = wfo_ctx;
 	unsigned int request = WFO_PE_TXQ_OWNED | WFO_PE_TXQ_RERUN;
+	unsigned long tflags;
+	bool aql_unblock = (tid == 0xff);
 	bool batchable;
 
 	if (!pe || !READ_ONCE(pe->running) || !READ_ONCE(pe->tx_active))
 		return false;
 
-	batchable = macid && macid < RTL9617C_WFO_MAX_MACIDS && is_ap &&
-		    wfo_txq_should_hold(pe, macid, ac, tid);
-	if (!batchable)
-		request |= WFO_PE_TXQ_EXPEDITE | WFO_PE_TXQ_FLUSH;
-	else if (depth_frames >= (READ_ONCE(pe->tx_batch_frames) ?:
-				  WFO_PE_HE160_TX_BATCH_FRAMES))
+	if (aql_unblock) {
+		/* Non-flushing AQL-unblocked wakeup: dispatch immediately
+		 * without breaking A-MSDU tail-hold on unstalled HE160 STAs. */
+		batchable = false;
 		request |= WFO_PE_TXQ_EXPEDITE;
+	} else {
+		batchable = macid && macid < RTL9617C_WFO_MAX_MACIDS && is_ap &&
+			    wfo_txq_should_hold(pe, macid, ac, tid);
+		if (!batchable)
+			request |= WFO_PE_TXQ_EXPEDITE | WFO_PE_TXQ_FLUSH;
+		else if (depth_frames >= (READ_ONCE(pe->tx_batch_frames) ?:
+					  WFO_PE_HE160_TX_BATCH_FRAMES))
+			request |= WFO_PE_TXQ_EXPEDITE;
+	}
 
+	spin_lock_irqsave(&pe->txq_timer_lock, tflags);
 	if (!(atomic_fetch_or(request, &pe->txq_schedule) & WFO_PE_TXQ_OWNED)) {
 		if (batchable) {
 			unsigned int cpu = WFO_PE_HE160_TX_BATCH_CPU;
@@ -4949,22 +5485,29 @@ static bool wfo_wake_tx_queue(void *wfo_ctx, u8 macid, u8 ac, u8 tid,
 			WRITE_ONCE(pe->tx_batch_cpu, cpu);
 			if (wfo_tx_take_credit_wake(pe) ||
 			    (atomic_read(&pe->txq_schedule) & WFO_PE_TXQ_EXPEDITE)) {
+				spin_unlock_irqrestore(&pe->txq_timer_lock, tflags);
 				wfo_tx_batch_kick(pe);
 				return true;
 			}
+			pe->tx_tail_deadline = ktime_add_us(ktime_get(), batch_us);
 			hrtimer_start(&pe->tx_batch_timer,
 				      ns_to_ktime(batch_us * NSEC_PER_USEC),
 				      HRTIMER_MODE_REL_PINNED_SOFT);
-			smp_mb();
-		} else {
-			tasklet_schedule(&pe->tx_tasklet);
+			spin_unlock_irqrestore(&pe->txq_timer_lock, tflags);
 			return true;
 		}
+		spin_unlock_irqrestore(&pe->txq_timer_lock, tflags);
+		tasklet_schedule(&pe->tx_tasklet);
+		return true;
 	}
 	if (((atomic_read(&pe->txq_schedule) & WFO_PE_TXQ_EXPEDITE) ||
 	     wfo_tx_credit_wake_pending(pe)) &&
-	    hrtimer_try_to_cancel(&pe->tx_batch_timer) > 0)
+	    hrtimer_try_to_cancel(&pe->tx_batch_timer) > 0) {
+		spin_unlock_irqrestore(&pe->txq_timer_lock, tflags);
 		wfo_tx_batch_kick(pe);
+		return true;
+	}
+	spin_unlock_irqrestore(&pe->txq_timer_lock, tflags);
 	return true;
 }
 
@@ -5007,9 +5550,8 @@ static void wfo_ba_update_cmac(struct wfo_pe *pe, unsigned int macid)
 	u32 w1 = 0, m1 = 0, w3 = 0, m3 = 0, w4 = 0;
 
 	if (short_wd) {
-		for (tid = 1; tid < 8; tid++)
-			if (pe->peer_tx_ba[macid][tid])
-				tid0 = min(tid0, pe->peer_tx_ba[macid][tid]);
+		/* Short WD is used exclusively on TID 0; do not let a small
+		 * VO/VI BA window crush TID 0's CMAC max_agg. */
 		max_agg = tid0;
 		m1 = GENMASK(26, 25);
 		w3 = BIT(7);
@@ -5037,6 +5579,7 @@ static int wfo_peer_ssn(void *wfo_ctx, u8 macid, u16 tid)
 	    !macid || macid >= RTL9617C_WFO_MAX_MACIDS ||
 	    !pe->peer_is_sta[macid] || tid >= 8)
 		return -1;
+	dma_rmb();
 	return get_unaligned_le32(pe->tx.memory + 0x10000 +
 				  (macid * 8 + tid) * 4) & 0xfff;
 }
@@ -5159,6 +5702,7 @@ static void wfo_key(void *wfo_ctx, u8 macid, u8 keyidx, u8 hw_key_idx, u64 tx_pn
 		    bool pairwise_ccmp, bool added)
 {
 	struct wfo_pe *pe = wfo_ctx;
+	unsigned long flags;
 	unsigned int tid;
 
 	if (!pe || !READ_ONCE(pe->tx_active) || !pairwise_ccmp ||
@@ -5172,8 +5716,10 @@ static void wfo_key(void *wfo_ctx, u8 macid, u8 keyidx, u8 hw_key_idx, u64 tx_pn
 		put_unaligned_le32(0, pe->uplink_states + 0x10200 + macid * 4);
 		dma_wmb();
 	}
+	spin_lock_irqsave(&pe->lock, flags);
 	pe->peer_has_key[macid] = added;
 	pe->peer_keyidx[macid] = added ? keyidx : 0;
+	spin_unlock_irqrestore(&pe->lock, flags);
 	pe->uplink_pending_tids[macid] = 0;
 	if (added && pe->uplink_states) {
 		for (tid = 0; tid < 16; tid++)
@@ -5189,10 +5735,12 @@ static void wfo_key(void *wfo_ctx, u8 macid, u8 keyidx, u8 hw_key_idx, u64 tx_pn
 			 ((u32)pe->checksum_enabled << 17) |
 			 ((u32)pe->peer_client[macid] << 23);
 
+		spin_lock_irqsave(&pe->lock, flags);
 		pe->peer_key_word[macid] = peer_key;
 		if (pe->tx.memory)
 			put_unaligned_le32(w4, pe->tx.memory + 0xd000 + macid * 32 + 16);
 		wfo_write_peer_w5(pe, macid);
+		spin_unlock_irqrestore(&pe->lock, flags);
 		if (tx_pn == RTL9617C_WFO_KEEP_HW_PN) {
 			smp_store_release(&pe->mc_key_ready[macid], true);
 		} else if (!pe->host_ops->send_h2c_dctl_key_pn(pe->host_ctx, macid,
@@ -5204,11 +5752,37 @@ static void wfo_key(void *wfo_ctx, u8 macid, u8 keyidx, u8 hw_key_idx, u64 tx_pn
 			 ((u32)pe->checksum_enabled << 17) |
 			 ((u32)pe->peer_client[macid] << 23);
 
+		spin_lock_irqsave(&pe->lock, flags);
 		pe->peer_key_word[macid] = 0;
 		if (pe->tx.memory)
 			put_unaligned_le32(w4, pe->tx.memory + 0xd000 + macid * 32 + 16);
 		wfo_write_peer_w5(pe, macid);
+		spin_unlock_irqrestore(&pe->lock, flags);
 	}
+}
+
+static void wfo_peer_evict_preload(struct wfo_pe *pe, unsigned int macid)
+{
+	unsigned long flags;
+	bool had_swd;
+
+	if (!test_and_clear_bit(macid, pe->preload_peers))
+		return;
+	spin_lock_irqsave(&pe->lock, flags);
+	had_swd = READ_ONCE(pe->peer_short_wd[macid]);
+	pe->peer_preload[macid] = false;
+	WRITE_ONCE(pe->peer_short_wd[macid], false);
+	wfo_write_peer_w5(pe, macid);
+	spin_unlock_irqrestore(&pe->lock, flags);
+
+	pe->host_ops->send_h2c_cmac_ext(pe->host_ctx, macid,
+					0, had_swd ? 0xf0000000U : 0,
+					0, had_swd ? 0x1ffU : 0,
+					0, BIT(15) | (had_swd ? BIT(7) : 0),
+					0, 0,
+					0, had_swd ? BIT(14) : 0);
+	if (had_swd && pe->peer_tx_ba[macid][0])
+		wfo_ba_update_cmac(pe, macid);
 }
 
 static void wfo_peer_apply_preload_swd(struct wfo_pe *pe, unsigned int macid)
@@ -5217,6 +5791,7 @@ static void wfo_peer_apply_preload_swd(struct wfo_pe *pe, unsigned int macid)
 	bool old_preload = pe->peer_preload[macid];
 	bool old_swd = READ_ONCE(pe->peer_short_wd[macid]);
 	bool is_a4 = READ_ONCE(pe->peer_a4[macid]);
+	unsigned long flags;
 	bool want_preload, want_swd;
 
 	if (!READ_ONCE(pe->tx_active) || !macid ||
@@ -5257,9 +5832,11 @@ static void wfo_peer_apply_preload_swd(struct wfo_pe *pe, unsigned int macid)
 
 	if (!want_preload) {
 		clear_bit(macid, pe->preload_peers);
+		spin_lock_irqsave(&pe->lock, flags);
 		pe->peer_preload[macid] = false;
 		WRITE_ONCE(pe->peer_short_wd[macid], false);
 		wfo_write_peer_w5(pe, macid);
+		spin_unlock_irqrestore(&pe->lock, flags);
 		pe->host_ops->send_h2c_cmac_ext(pe->host_ctx, macid,
 						0, old_swd ? 0xf0000000U : 0,
 						0, old_swd ? 0x1ffU : 0,
@@ -5284,14 +5861,67 @@ static void wfo_peer_apply_preload_swd(struct wfo_pe *pe, unsigned int macid)
 						     w1, m1, w2, m2,
 						     BIT(15), m3,
 						     0, 0, w5, m5)) {
+			spin_lock_irqsave(&pe->lock, flags);
 			pe->peer_preload[macid] = true;
 			WRITE_ONCE(pe->peer_short_wd[macid], want_swd);
-		} else if (!old_preload) {
-			clear_bit(macid, pe->preload_peers);
+			wfo_write_peer_w5(pe, macid);
+			spin_unlock_irqrestore(&pe->lock, flags);
+		} else {
+			if (!old_preload)
+				clear_bit(macid, pe->preload_peers);
+			spin_lock_irqsave(&pe->lock, flags);
+			wfo_write_peer_w5(pe, macid);
+			spin_unlock_irqrestore(&pe->lock, flags);
 		}
-		wfo_write_peer_w5(pe, macid);
 		if (want_swd != old_swd && pe->peer_tx_ba[macid][0])
 			wfo_ba_update_cmac(pe, macid);
+	}
+}
+
+static void wfo_preload_rebalance(struct wfo_pe *pe)
+{
+	unsigned int limit = READ_ONCE(pe->mib.preload_max);
+	unsigned int macid, best_cand = 0, worst_victim = 0;
+	u64 best_score = 0, worst_score = U64_MAX;
+	unsigned int used;
+
+	if (!limit || pe->chip != RTL9617C_WFO_CHIP_8852C ||
+	    !READ_ONCE(pe->running) || !READ_ONCE(pe->tx_active))
+		return;
+
+	used = bitmap_weight(pe->preload_peers, RTL9617C_WFO_MAX_MACIDS);
+	for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
+		const struct wfo_sta_ctrl *sc = &pe->sta_ctrl[macid];
+		u64 score;
+
+		if (!READ_ONCE(pe->peer_authorized[macid]) ||
+		    pe->peer_client[macid] || sc->preload >= 0)
+			continue;
+		score = (u64)pe->traffic[macid].smooth_tx * 2ULL +
+			pe->traffic[macid].smooth_rx;
+		if (test_bit(macid, pe->preload_peers)) {
+			if (score < worst_score) {
+				worst_score = score;
+				worst_victim = macid;
+			}
+		} else {
+			if (score > best_score || (!best_cand && used < limit)) {
+				best_score = score;
+				best_cand = macid;
+			}
+		}
+	}
+	if (!best_cand)
+		return;
+	if (used < limit) {
+		wfo_peer_apply_preload_swd(pe, best_cand);
+		return;
+	}
+	if (worst_victim && best_score > worst_score * 2ULL + 4096ULL) {
+		wfo_peer_evict_preload(pe, worst_victim);
+		if (READ_ONCE(pe->peer_authorized[best_cand]) &&
+		    READ_ONCE(pe->running) && READ_ONCE(pe->tx_active))
+			wfo_peer_apply_preload_swd(pe, best_cand);
 	}
 }
 
@@ -5340,13 +5970,17 @@ static void wfo_sta_ctrl_reapply(struct wfo_pe *pe)
 static void wfo_a4_program_wid(struct wfo_pe *pe, unsigned int macid)
 {
 	struct wfo_pe_vif_slot *ap_vif;
+	struct net_device *ndev;
 	bool dedicated_wid;
 
 	wfo_a4_wid_clear_macid(pe, macid);
 	if (!READ_ONCE(pe->peer_a4[macid]) || !pe->peer_wifi_id[macid] ||
 	    pe->peer_wifi_id[macid] >= 64U)
 		return;
-	ap_vif = wfo_vif_find(pe, pe->peer_netdev[macid], NULL);
+	ndev = wfo_peer_netdev_get(pe, macid);
+	ap_vif = wfo_vif_find(pe, ndev, NULL);
+	if (ndev)
+		dev_put(ndev);
 	dedicated_wid = pe->peer_client[macid] ||
 			!ap_vif || ap_vif->iftype != RTL9617C_WFO_IFTYPE_AP;
 	if (dedicated_wid)
@@ -5370,10 +6004,11 @@ static void wfo_a4_sync_work(struct work_struct *work)
 
 		if (!READ_ONCE(pe->peer_a4[macid]) || !pe->peer_is_sta[macid])
 			continue;
-		ndev = pe->peer_netdev[macid];
+		ndev = wfo_peer_netdev_get(pe, macid);
 		if (!ndev)
 			continue;
 		wid = wfo_ni_wifi_id(pe, ndev);
+		dev_put(ndev);
 		if (wid <= 0 || (u32)wid == pe->peer_wifi_id[macid])
 			continue;
 		pe->peer_wifi_id[macid] = wid;
@@ -5407,23 +6042,37 @@ static int wfo_switchdev_event(struct notifier_block *nb, unsigned long event,
 	spin_lock_irqsave(&wfo_radios_lock, rflags);
 	for (slot = 0; slot < 2; slot++) {
 		struct wfo_pe *pe = wfo_radios[slot];
-		unsigned int macid;
+		unsigned int macid, match_macid = 0;
 
 		if (!pe || !READ_ONCE(pe->tx_active))
 			continue;
 		spin_lock(&pe->lock);
-		for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
-			if (!pe->peer_a4[macid] || pe->peer_netdev[macid] != dev)
-				continue;
-			if (event == SWITCHDEV_FDB_ADD_TO_DEVICE) {
-				if (!ether_addr_equal(fdb->addr,
-						      pe->peer_bssid[macid]))
-					wfo_a4_db_upsert_locked(pe, fdb->addr,
-								macid);
-			} else {
+		if (event == SWITCHDEV_FDB_ADD_TO_DEVICE) {
+			for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
+				if (!pe->peer_a4[macid])
+					continue;
+				if (pe->peer_netdev[macid] == dev) {
+					if (!match_macid)
+						match_macid = macid;
+				} else {
+					wfo_a4_db_del_locked(pe, fdb->addr,
+							     macid);
+				}
+			}
+			if (match_macid &&
+			    !ether_addr_equal(fdb->addr,
+					      pe->peer_bssid[match_macid]))
+				wfo_a4_db_upsert_locked(pe, fdb->addr,
+							match_macid);
+			else if (!match_macid)
+				wfo_a4_db_del_locked(pe, fdb->addr, 0);
+		} else {
+			for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
+				if (!pe->peer_a4[macid] ||
+				    pe->peer_netdev[macid] != dev)
+					continue;
 				wfo_a4_db_del_locked(pe, fdb->addr, macid);
 			}
-			break;
 		}
 		spin_unlock(&pe->lock);
 	}
@@ -5440,7 +6089,7 @@ static int wfo_netdev_event(struct notifier_block *nb, unsigned long event,
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 	unsigned long rflags;
-	unsigned int slot;
+	unsigned int slot, total_puts = 0;
 
 	if (!dev || (event != NETDEV_UP && event != NETDEV_DOWN &&
 		     event != NETDEV_UNREGISTER))
@@ -5452,17 +6101,23 @@ static int wfo_netdev_event(struct notifier_block *nb, unsigned long event,
 		unsigned int macid;
 		bool need_sync = false;
 
-		if (!pe || !READ_ONCE(pe->tx_active))
+		if (!pe)
 			continue;
 		spin_lock(&pe->lock);
 		for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
-			if (!pe->peer_a4[macid] || pe->peer_netdev[macid] != dev)
+			bool is_a4;
+
+			if (pe->peer_netdev[macid] != dev)
 				continue;
+			is_a4 = pe->peer_a4[macid];
 			if (event == NETDEV_UP) {
-				need_sync = true;
-			} else {
-				wfo_a4_db_flush_macid_locked(pe, macid);
-				wfo_a4_wid_clear_macid(pe, macid);
+				if (is_a4 && READ_ONCE(pe->tx_active))
+					need_sync = true;
+			} else if (is_a4 || event == NETDEV_UNREGISTER) {
+				if (is_a4) {
+					wfo_a4_db_flush_macid_locked(pe, macid);
+					wfo_a4_wid_clear_macid(pe, macid);
+				}
 				if (pe->tx.memory) {
 					put_unaligned_le32(0, pe->tx.memory +
 							      0x11a00 +
@@ -5476,15 +6131,20 @@ static int wfo_netdev_event(struct notifier_block *nb, unsigned long event,
 					dma_wmb();
 				}
 				pe->peer_wifi_id[macid] = 0;
-				if (event == NETDEV_UNREGISTER)
+				if (event == NETDEV_UNREGISTER) {
 					pe->peer_netdev[macid] = NULL;
+					total_puts++;
+				}
 			}
 		}
-		spin_unlock(&pe->lock);
-		if (need_sync && READ_ONCE(pe->running))
+		if (need_sync && READ_ONCE(pe->running) &&
+		    READ_ONCE(pe->tx_active) && !pe->a4_sync_stopped)
 			queue_work(system_wq, &pe->a4_sync_work);
+		spin_unlock(&pe->lock);
 	}
 	spin_unlock_irqrestore(&wfo_radios_lock, rflags);
+	while (total_puts--)
+		dev_put(dev);
 	return NOTIFY_DONE;
 }
 
@@ -5497,6 +6157,8 @@ static void wfo_sta_set_4addr(void *wfo_ctx, u8 macid,
 			      struct net_device *netdev, bool enabled)
 {
 	struct wfo_pe *pe = wfo_ctx;
+	struct net_device *cur_ndev;
+	unsigned long flags;
 	int wid;
 
 	if (!pe || !READ_ONCE(pe->tx_active) || !macid ||
@@ -5507,16 +6169,19 @@ static void wfo_sta_set_4addr(void *wfo_ctx, u8 macid,
 	if (!READ_ONCE(pe->tx_active))
 		goto unlock;
 
-	if (netdev && pe->peer_netdev[macid] && pe->peer_netdev[macid] != netdev) {
+	cur_ndev = wfo_peer_netdev_get(pe, macid);
+	if (netdev && cur_ndev && cur_ndev != netdev) {
 		if (READ_ONCE(pe->peer_authorized[macid]) ||
 		    (pe->tx.memory &&
 		     get_unaligned_le32(pe->tx.memory + 0x11a00 + macid * 4)))
 			wfo_route_peer(pe, macid, false);
 	}
+	if (cur_ndev)
+		dev_put(cur_ndev);
 
 	WRITE_ONCE(pe->peer_a4[macid], enabled);
 	if (netdev)
-		pe->peer_netdev[macid] = netdev;
+		wfo_peer_netdev_set(pe, macid, netdev);
 
 	if (enabled) {
 		wfo_mc_invalidate(pe, macid, &pe->mc_route_ready[macid]);
@@ -5529,6 +6194,7 @@ static void wfo_sta_set_4addr(void *wfo_ctx, u8 macid,
 		wfo_peer_apply_preload_swd(pe, macid);
 	}
 
+	spin_lock_irqsave(&pe->lock, flags);
 	if (pe->tx.memory) {
 		u32 w2 = get_unaligned_le32(pe->tx.memory + 0xd000 +
 					    macid * 32 + 8);
@@ -5537,8 +6203,12 @@ static void wfo_sta_set_4addr(void *wfo_ctx, u8 macid,
 		put_unaligned_le32(w2, pe->tx.memory + 0xd000 + macid * 32 + 8);
 		dma_wmb();
 	}
+	spin_unlock_irqrestore(&pe->lock, flags);
 
-	wid = wfo_ni_wifi_id(pe, pe->peer_netdev[macid]);
+	cur_ndev = wfo_peer_netdev_get(pe, macid);
+	wid = wfo_ni_wifi_id(pe, cur_ndev);
+	if (cur_ndev)
+		dev_put(cur_ndev);
 	pe->peer_wifi_id[macid] = wid > 0 ? wid : 0;
 	wfo_a4_program_wid(pe, macid);
 
@@ -5578,31 +6248,42 @@ static void wfo_sta_add(void *wfo_ctx, const struct rtl9617c_wfo_sta_caps *caps)
 {
 	struct wfo_pe *pe = wfo_ctx;
 	unsigned int macid = caps->macid;
+	unsigned long flags;
 
 	if (!pe || !READ_ONCE(pe->tx_active) || !macid ||
 	    macid >= RTL9617C_WFO_MAX_MACIDS)
 		return;
+	mutex_lock(&pe->state_lock);
+	if (!READ_ONCE(pe->tx_active)) {
+		mutex_unlock(&pe->state_lock);
+		return;
+	}
 	wfo_peer_tables_clear(pe, macid);
+	wfo_peer_netdev_set(pe, macid, caps->netdev);
+	spin_lock_irqsave(&pe->lock, flags);
 	pe->peer_is_sta[macid] = true;
 	pe->peer_qos[macid] = caps->wme;
 	pe->peer_client[macid] = caps->iftype == RTL9617C_WFO_IFTYPE_STA;
 	WRITE_ONCE(pe->peer_a4[macid], caps->use_4addr);
 	ether_addr_copy(pe->peer_addr[macid], caps->addr);
 	ether_addr_copy(pe->peer_bssid[macid], caps->bssid);
-	pe->peer_netdev[macid] = caps->netdev;
 
-	put_unaligned_le32(pe->mib.ps_timeout_sec,
-			   pe->tx.memory + RTL_AX_NI_PS_TIMEOUT + macid * 4);
-	put_unaligned_le32(wfo_peer_hdr_bytes(pe, macid) << 16,
-			   pe->tx.memory + 0xd000 + macid * 32 + 8);
-	memcpy(pe->tx.memory + 0xe400 + macid * 8, caps->addr, ETH_ALEN);
-	memcpy(pe->tx.memory + RTL_AX_TX_PEER_BSSID + macid * 8,
-	       caps->bssid, ETH_ALEN);
-	put_unaligned_le32(((u32)macid << 24) | BIT(18) |
-			   ((u32)pe->checksum_enabled << 17) |
-			   ((u32)pe->peer_client[macid] << 23),
-			   pe->tx.memory + 0xd000 + macid * 32 + 16);
-	dma_wmb();
+	if (pe->tx.memory) {
+		put_unaligned_le32(pe->mib.ps_timeout_sec,
+				   pe->tx.memory + RTL_AX_NI_PS_TIMEOUT + macid * 4);
+		put_unaligned_le32(wfo_peer_hdr_bytes(pe, macid) << 16,
+				   pe->tx.memory + 0xd000 + macid * 32 + 8);
+		memcpy(pe->tx.memory + 0xe400 + macid * 8, caps->addr, ETH_ALEN);
+		memcpy(pe->tx.memory + RTL_AX_TX_PEER_BSSID + macid * 8,
+		       caps->bssid, ETH_ALEN);
+		put_unaligned_le32(((u32)macid << 24) | BIT(18) |
+				   ((u32)pe->checksum_enabled << 17) |
+				   ((u32)pe->peer_client[macid] << 23),
+				   pe->tx.memory + 0xd000 + macid * 32 + 16);
+		dma_wmb();
+	}
+	spin_unlock_irqrestore(&pe->lock, flags);
+	mutex_unlock(&pe->state_lock);
 }
 
 static void wfo_sta_remove(void *wfo_ctx, u8 macid)
@@ -5622,11 +6303,15 @@ static void wfo_sta_remove(void *wfo_ctx, u8 macid)
 	wfo_a4_db_flush_macid(pe, macid);
 	wfo_a4_wid_clear_macid(pe, macid);
 	if (test_and_clear_bit(macid, pe->preload_peers)) {
-		bool had_swd = READ_ONCE(pe->peer_short_wd[macid]);
+		unsigned long flags;
+		bool had_swd;
 
+		spin_lock_irqsave(&pe->lock, flags);
+		had_swd = READ_ONCE(pe->peer_short_wd[macid]);
 		pe->peer_preload[macid] = false;
 		WRITE_ONCE(pe->peer_short_wd[macid], false);
 		wfo_write_peer_w5(pe, macid);
+		spin_unlock_irqrestore(&pe->lock, flags);
 		pe->host_ops->send_h2c_cmac_ext(pe->host_ctx, macid,
 						0, had_swd ? 0xf0000000U : 0,
 						0, had_swd ? 0x1ffU : 0,
@@ -5722,7 +6407,7 @@ static void wfo_sta_assoc(void *wfo_ctx,
 		pe->peer_swd_capable[macid] = caps->has_he && caps->ldpc;
 		ether_addr_copy(pe->peer_addr[macid], caps->addr);
 		ether_addr_copy(pe->peer_bssid[macid], caps->bssid);
-		pe->peer_netdev[macid] = caps->netdev;
+		wfo_peer_netdev_set(pe, macid, caps->netdev);
 
 		/* Never register 4-addr AP_VLAN netdevs into pe->vifs[] */
 		if (!(is_a4 && caps->iftype == RTL9617C_WFO_IFTYPE_AP))
@@ -5733,6 +6418,8 @@ static void wfo_sta_assoc(void *wfo_ctx,
 		wid = vslot ? (int)vslot->wifi_id : wfo_ni_wifi_id(pe, caps->netdev);
 		pe->peer_wifi_id[macid] = wid > 0 ? wid : 0;
 
+		wfo_rate_caps_from_sta(pe, caps, &rate, &rate_caps);
+		spin_lock_irqsave(&pe->lock, flags);
 		put_unaligned_le32(pe->mib.ps_timeout_sec,
 				   pe->tx.memory + RTL_AX_NI_PS_TIMEOUT + macid * 4);
 		put_unaligned_le32(wfo_peer_hdr_bytes(pe, macid) << 16,
@@ -5740,10 +6427,6 @@ static void wfo_sta_assoc(void *wfo_ctx,
 		memcpy(pe->tx.memory + 0xe400 + macid * 8, caps->addr, ETH_ALEN);
 		memcpy(pe->tx.memory + RTL_AX_TX_PEER_BSSID + macid * 8,
 		       caps->bssid, ETH_ALEN);
-		wfo_a4_program_wid(pe, macid);
-
-		wfo_rate_caps_from_sta(pe, caps, &rate, &rate_caps);
-		spin_lock_irqsave(&pe->lock, flags);
 		pe->peer_bw[macid] = caps->bw;
 		pe->peer_rates[macid] = rate | BIT(31);
 		put_unaligned_le32(rate, pe->tx.memory + 0xd000 + macid * 32 + 12);
@@ -5751,8 +6434,11 @@ static void wfo_sta_assoc(void *wfo_ctx,
 		dma_wmb();
 		spin_unlock_irqrestore(&pe->lock, flags);
 
+		wfo_a4_program_wid(pe, macid);
 		wfo_peer_apply_preload_swd(pe, macid);
+		spin_lock_irqsave(&pe->lock, flags);
 		wfo_write_peer_w5(pe, macid);
+		spin_unlock_irqrestore(&pe->lock, flags);
 		wfo_bfee_set_peer(pe, macid, wfo_bfee_params_from_caps(pe, caps));
 
 		memset(traffic, 0, sizeof(*traffic));
@@ -5851,11 +6537,15 @@ static void wfo_sta_assoc(void *wfo_ctx,
 		wfo_bfee_set_peer(pe, macid, (struct wfo_pe_bfee_params){});
 		wfo_route_peer(pe, macid, false);
 		if (test_and_clear_bit(macid, pe->preload_peers)) {
-			bool had_swd = READ_ONCE(pe->peer_short_wd[macid]);
+			unsigned long flags;
+			bool had_swd;
 
+			spin_lock_irqsave(&pe->lock, flags);
+			had_swd = READ_ONCE(pe->peer_short_wd[macid]);
 			pe->peer_preload[macid] = false;
 			WRITE_ONCE(pe->peer_short_wd[macid], false);
 			wfo_write_peer_w5(pe, macid);
+			spin_unlock_irqrestore(&pe->lock, flags);
 			pe->host_ops->send_h2c_cmac_ext(pe->host_ctx, macid,
 							0, had_swd ? 0xf0000000U : 0,
 							0, had_swd ? 0x1ffU : 0,
@@ -6023,15 +6713,24 @@ static void wfo_vif_up(void *wfo_ctx, const struct rtl9617c_wfo_vif_info *vif)
 			wfo_uplink_arm(pe);
 		/* Refresh any already-authorized peers bound to this VIF */
 		for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
+			struct net_device *pndev;
+
 			if (!pe->peer_authorized[macid])
 				continue;
+			pndev = wfo_peer_netdev_get(pe, macid);
 			if (READ_ONCE(pe->peer_a4[macid]) &&
-			    pe->peer_netdev[macid] &&
-			    pe->peer_netdev[macid] != vslot->netdev)
+			    pndev && pndev != vslot->netdev) {
+				dev_put(pndev);
 				continue;
-			if (pe->peer_netdev[macid] != vslot->netdev &&
-			    !ether_addr_equal(pe->peer_bssid[macid], vif->addr))
+			}
+			if (pndev != vslot->netdev &&
+			    !ether_addr_equal(pe->peer_bssid[macid], vif->addr)) {
+				if (pndev)
+					dev_put(pndev);
 				continue;
+			}
+			if (pndev)
+				dev_put(pndev);
 			pe->peer_wifi_id[macid] = vslot->wifi_id;
 			memcpy(pe->tx.memory + RTL_AX_TX_PEER_BSSID + macid * 8,
 			       vif->addr, ETH_ALEN);
@@ -6053,10 +6752,13 @@ static void wfo_vif_down(void *wfo_ctx,
 
 	mutex_lock(&pe->state_lock);
 	for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
+		struct net_device *pndev = wfo_peer_netdev_get(pe, macid);
 		bool match = vif->netdev ?
-			     (pe->peer_netdev[macid] == vif->netdev) :
+			     (pndev == vif->netdev) :
 			     (!is_zero_ether_addr(vif->addr) &&
 			      ether_addr_equal(pe->peer_bssid[macid], vif->addr));
+		if (pndev)
+			dev_put(pndev);
 		if (!match)
 			continue;
 		if (pe->peer_authorized[macid] ||
@@ -6073,8 +6775,8 @@ static void wfo_vif_down(void *wfo_ctx,
 			dma_wmb();
 		}
 		pe->peer_wifi_id[macid] = 0;
-		pe->peer_netdev[macid] = NULL;
 		mutex_unlock(&pe->uplink_lock);
+		wfo_peer_netdev_set(pe, macid, NULL);
 	}
 
 	if (pe->tx.memory && vif->mac_id < RTL9617C_WFO_MAX_MACIDS &&
@@ -6106,7 +6808,8 @@ static void wfo_vif_down(void *wfo_ctx,
 	mutex_unlock(&pe->state_lock);
 }
 
-static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio)
+static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool wake_queues,
+			bool freeing_radio)
 {
 	DECLARE_BITMAP(preload_save, RTL9617C_WFO_MAX_MACIDS);
 	DECLARE_BITMAP(swd_save, RTL9617C_WFO_MAX_MACIDS);
@@ -6125,12 +6828,12 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	atomic_andnot(BIT(pe->slot), &wfo_attached_mask);
 	spin_lock_irqsave(&pe->lock, flags);
 	WRITE_ONCE(pe->running, false);
+	pe->a4_sync_stopped = true;
 	spin_unlock_irqrestore(&pe->lock, flags);
 	wfo_sync_host_state(pe);
 	wake_up_all(&pe->wait);
 
 	cancel_delayed_work_sync(&pe->traffic_work);
-	cancel_delayed_work_sync(&pe->credit_poll);
 	/* Kill tx_tasklet before cancelling tx_batch_timer so a running
 	 * tasklet cannot re-arm the timer, then kill again after dispatch.
 	 */
@@ -6138,6 +6841,7 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	hrtimer_cancel(&pe->tx_batch_timer);
 	cancel_work_sync(&pe->tx_batch_dispatch);
 	tasklet_kill(&pe->tx_tasklet);
+	hrtimer_cancel(&pe->credit_timer);
 	atomic_set(&pe->txq_schedule, 0);
 	pe->tx_tail_deadline = 0;
 
@@ -6179,6 +6883,8 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 		tx_stop_err = pe_probe_stop(&pe->tx);
 	}
 	wfo_event_release(pe);
+	cancel_delayed_work_sync(&pe->work);
+	hrtimer_cancel(&pe->uplink_sync_timer);
 	cancel_delayed_work_sync(&pe->work);
 	cancel_work_sync(&pe->ps_work);
 
@@ -6245,17 +6951,13 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 					  pe->pe_forward, pe->pe_forward_dma);
 		pe->pe_forward = NULL;
 	}
-	if (pe->uplink_states) {
-		if (rx_dma_safe)
-			dma_free_coherent(pe->dma_device, SZ_128K,
-					  pe->uplink_states, pe->uplink_states_dma);
-		pe->uplink_states = NULL;
-	}
+	wfo_uplink_states_free(pe, rx_dma_safe);
 	pe->pool_initialized = false;
 	pe->tx_producer = 0;
 	pe->tx_consumer_cached = 0;
 	pe->tx_occupied = 0;
 	pe->tx_paused = false;
+	WRITE_ONCE(pe->tx_opened, false);
 	pe->tx_clean_paused = false;
 	pe->tx_queues_stopped = false;
 	WRITE_ONCE(pe->tx_credit_wake, false);
@@ -6271,7 +6973,7 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	memset(pe->peer_is_sta, 0, sizeof(pe->peer_is_sta));
 	memset(pe->peer_addr, 0, sizeof(pe->peer_addr));
 	memset(pe->peer_bssid, 0, sizeof(pe->peer_bssid));
-	memset(pe->peer_netdev, 0, sizeof(pe->peer_netdev));
+	wfo_peer_netdev_clear_all(pe);
 	memset(pe->peer_wifi_id, 0, sizeof(pe->peer_wifi_id));
 	memset(pe->mc_ap_peer, 0, sizeof(pe->mc_ap_peer));
 	memset(pe->mc_route_ready, 0, sizeof(pe->mc_route_ready));
@@ -6293,8 +6995,9 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	memset(pe->peer_arm_rx_bytes, 0, sizeof(pe->peer_arm_rx_bytes));
 	memset(pe->peer_arm_tx_bytes, 0, sizeof(pe->peer_arm_tx_bytes));
 	memset(pe->peer_arm_tx_pkts, 0, sizeof(pe->peer_arm_tx_pkts));
-	memset(pe->bfee, 0, sizeof(pe->bfee));
-	pe->bfee_active = false;
+	memset(pe->ac_pending, 0, sizeof(pe->ac_pending));
+	memset(pe->ac_tx_pkts, 0, sizeof(pe->ac_tx_pkts));
+	wfo_bfee_restore_default(pe);
 	memset(pe->traffic, 0, sizeof(pe->traffic));
 	memset(&pe->traffic_wmm, 0, sizeof(pe->traffic_wmm));
 	memset(pe->route_tim, 0, sizeof(pe->route_tim));
@@ -6307,6 +7010,7 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	pe->ps_buffered_seen = 0;
 	pe->ps_ni_sent_seen = 0;
 	pe->traffic_peer = 0;
+	pe->preload_rebal_ticks = 0;
 	pe->traffic_busy = false;
 
 	if (restore_host) {
@@ -6325,7 +7029,8 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 			}
 			if (pe->edca_be_valid)
 				wfo_write32(pe, WFO_PE_EDCA_BE_REG, pe->edca_be_saved);
-			pe->host_ops->wake_queues(pe->host_ctx);
+			if (wake_queues)
+				pe->host_ops->wake_queues(pe->host_ctx);
 		} else {
 			dev_err(pe->host_dma_dev,
 				"wfo radio%u PE still active (rx=%d tx=%d); skipping host PCIe DMA resume to avoid concurrent ring corruption\n",
@@ -6394,21 +7099,46 @@ static void wfo_quiesce_for_reset(void *wfo_ctx)
 		return;
 
 	mutex_lock(&pe->state_lock);
+	if (!READ_ONCE(pe->attached) && !READ_ONCE(pe->tx_active) &&
+	    !READ_ONCE(pe->rx_owned)) {
+		wfo_mc_unregister(pe);
+		spin_lock_irqsave(&pe->lock, flags);
+		WRITE_ONCE(pe->running, false);
+		pe->a4_sync_stopped = true;
+		spin_unlock_irqrestore(&pe->lock, flags);
+		wake_up_all(&pe->wait);
+		cancel_delayed_work_sync(&pe->traffic_work);
+		tasklet_kill(&pe->tx_tasklet);
+		hrtimer_cancel(&pe->tx_batch_timer);
+		cancel_work_sync(&pe->tx_batch_dispatch);
+		tasklet_kill(&pe->tx_tasklet);
+		hrtimer_cancel(&pe->credit_timer);
+		atomic_set(&pe->txq_schedule, 0);
+		pe->tx_tail_deadline = 0;
+		cancel_delayed_work_sync(&pe->work);
+		hrtimer_cancel(&pe->uplink_sync_timer);
+		cancel_delayed_work_sync(&pe->work);
+		cancel_work_sync(&pe->ps_work);
+		mutex_unlock(&pe->state_lock);
+		cancel_work_sync(&pe->a4_sync_work);
+		return;
+	}
 	wfo_mc_unregister(pe);
 
 	WRITE_ONCE(pe->attached, false);
 	atomic_andnot(BIT(pe->slot), &wfo_attached_mask);
 	spin_lock_irqsave(&pe->lock, flags);
 	WRITE_ONCE(pe->running, false);
+	pe->a4_sync_stopped = true;
 	spin_unlock_irqrestore(&pe->lock, flags);
 	wake_up_all(&pe->wait);
 
 	cancel_delayed_work_sync(&pe->traffic_work);
-	cancel_delayed_work_sync(&pe->credit_poll);
 	tasklet_kill(&pe->tx_tasklet);
 	hrtimer_cancel(&pe->tx_batch_timer);
 	cancel_work_sync(&pe->tx_batch_dispatch);
 	tasklet_kill(&pe->tx_tasklet);
+	hrtimer_cancel(&pe->credit_timer);
 	atomic_set(&pe->txq_schedule, 0);
 	pe->tx_tail_deadline = 0;
 
@@ -6451,6 +7181,8 @@ static void wfo_quiesce_for_reset(void *wfo_ctx)
 	wake_up_all(&pe->wait);
 
 	wfo_event_release(pe);
+	cancel_delayed_work_sync(&pe->work);
+	hrtimer_cancel(&pe->uplink_sync_timer);
 	cancel_delayed_work_sync(&pe->work);
 	cancel_work_sync(&pe->ps_work);
 
@@ -6524,17 +7256,14 @@ static void wfo_halt_and_reclaim(void *wfo_ctx)
 				  pe->pe_forward, pe->pe_forward_dma);
 		pe->pe_forward = NULL;
 	}
-	if (pe->uplink_states) {
-		dma_free_coherent(pe->dma_device, SZ_128K,
-				  pe->uplink_states, pe->uplink_states_dma);
-		pe->uplink_states = NULL;
-	}
+	wfo_uplink_states_free(pe, true);
 
 	pe->pool_initialized = false;
 	pe->tx_producer = 0;
 	pe->tx_consumer_cached = 0;
 	pe->tx_occupied = 0;
 	pe->tx_paused = false;
+	WRITE_ONCE(pe->tx_opened, false);
 	pe->tx_clean_paused = false;
 	pe->tx_queues_stopped = false;
 	WRITE_ONCE(pe->tx_credit_wake, false);
@@ -6550,7 +7279,7 @@ static void wfo_halt_and_reclaim(void *wfo_ctx)
 	memset(pe->peer_offloaded, 0, sizeof(pe->peer_offloaded));
 	memset(pe->peer_addr, 0, sizeof(pe->peer_addr));
 	memset(pe->peer_bssid, 0, sizeof(pe->peer_bssid));
-	memset(pe->peer_netdev, 0, sizeof(pe->peer_netdev));
+	wfo_peer_netdev_clear_all(pe);
 	memset(pe->peer_wifi_id, 0, sizeof(pe->peer_wifi_id));
 	memset(pe->mc, 0, sizeof(pe->mc));
 	memset(pe->mc_retry, 0, sizeof(pe->mc_retry));
@@ -6574,10 +7303,10 @@ static void wfo_halt_and_reclaim(void *wfo_ctx)
 	memset(pe->peer_arm_tx_bytes, 0, sizeof(pe->peer_arm_tx_bytes));
 	memset(pe->peer_arm_tx_pkts, 0, sizeof(pe->peer_arm_tx_pkts));
 	memset(pe->ac_pending, 0, sizeof(pe->ac_pending));
+	memset(pe->ac_tx_pkts, 0, sizeof(pe->ac_tx_pkts));
 	memset(pe->tx_activity_seen, 0, sizeof(pe->tx_activity_seen));
 	memset(pe->ba_retry, 0, sizeof(pe->ba_retry));
-	memset(pe->bfee, 0, sizeof(pe->bfee));
-	pe->bfee_active = false;
+	wfo_bfee_restore_default(pe);
 	memset(pe->traffic, 0, sizeof(pe->traffic));
 	memset(&pe->traffic_wmm, 0, sizeof(pe->traffic_wmm));
 	memset(pe->route_tim, 0, sizeof(pe->route_tim));
@@ -6591,9 +7320,11 @@ static void wfo_halt_and_reclaim(void *wfo_ctx)
 	memset(pe->uplink_pending_tids, 0, sizeof(pe->uplink_pending_tids));
 	memset(pe->uplink_seen, 0, sizeof(pe->uplink_seen));
 	pe->uplink_forwarded_seen = 0;
+	pe->uplink_reorder_gen_seen = 0;
 	pe->ps_buffered_seen = 0;
 	pe->ps_ni_sent_seen = 0;
 	pe->traffic_peer = 0;
+	pe->preload_rebal_ticks = 0;
 	pe->traffic_busy = false;
 	/* Intentionally preserve edca_be_saved/valid, saved_*, a4_db, mib, sta_ctrl. */
 	mutex_unlock(&pe->state_lock);
@@ -6656,16 +7387,21 @@ static void *wfo_probe_radio(const struct rtl9617c_wfo_radio_info *info,
 	pe->slot = info->slot;
 
 	spin_lock_init(&pe->lock);
+	spin_lock_init(&pe->txq_timer_lock);
 	mutex_init(&pe->state_lock);
 	mutex_init(&pe->uplink_lock);
 	init_waitqueue_head(&pe->wait);
 	INIT_DELAYED_WORK(&pe->work, wfo_pe_work);
-	INIT_DELAYED_WORK(&pe->credit_poll, wfo_tx_credit_poll);
 	INIT_WORK(&pe->ps_work, wfo_ps_work);
 	INIT_WORK(&pe->tx_batch_dispatch, wfo_tx_batch_dispatch);
 	INIT_DELAYED_WORK(&pe->traffic_work, wfo_traffic_work);
 	INIT_WORK(&pe->a4_sync_work, wfo_a4_sync_work);
+	pe->a4_sync_stopped = true;
 	tasklet_setup(&pe->tx_tasklet, wfo_tx_queues);
+	hrtimer_setup(&pe->credit_timer, wfo_tx_credit_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+	hrtimer_setup(&pe->uplink_sync_timer, wfo_uplink_sync_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
 	hrtimer_setup(&pe->tx_batch_timer, wfo_tx_batch_timer,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL_PINNED_SOFT);
 	pe->tx_batch_us = WFO_PE_HE160_TX_BATCH_US;
@@ -6770,21 +7506,28 @@ static void wfo_free_radio(void *wfo_ctx)
 
 	wfo_debugfs_exit(pe);
 	if (READ_ONCE(pe->attached)) {
-		wfo_cleanup(pe, true, true);
+		wfo_cleanup(pe, true, true, true);
 	} else {
+		unsigned long flags;
+
+		spin_lock_irqsave(&pe->lock, flags);
+		pe->a4_sync_stopped = true;
+		spin_unlock_irqrestore(&pe->lock, flags);
 		wfo_mc_unregister(pe);
 		pe_probe_quiesce_for_free(&pe->rx);
 		pe_probe_quiesce_for_free(&pe->tx);
 	}
 	cancel_work_sync(&pe->a4_sync_work);
 	cancel_delayed_work_sync(&pe->traffic_work);
-	cancel_delayed_work_sync(&pe->credit_poll);
+	hrtimer_cancel(&pe->credit_timer);
+	hrtimer_cancel(&pe->uplink_sync_timer);
 	tasklet_kill(&pe->tx_tasklet);
 	hrtimer_cancel(&pe->tx_batch_timer);
 	cancel_work_sync(&pe->tx_batch_dispatch);
 	tasklet_kill(&pe->tx_tasklet);
 	cancel_delayed_work_sync(&pe->work);
 	cancel_work_sync(&pe->ps_work);
+	wfo_peer_netdev_clear_all(pe);
 	pe_probe_free(&pe->rx);
 	pe_probe_free(&pe->tx);
 	if (pe->ni_dev)
@@ -6819,19 +7562,34 @@ static int wfo_attach(void *wfo_ctx)
 	pe->pe_forward = dma_alloc_coherent(pe->dma_device,
 					    WFO_PE_FORWARD_BYTES,
 					    &pe->pe_forward_dma, GFP_KERNEL);
-	if (!pe->pe_forward) {
+	if (!pe->pe_forward ||
+	    !wfo_dma_in_kseg1(pe->pe_forward_dma, WFO_PE_FORWARD_BYTES)) {
 		ret = -ENOMEM;
 		goto err_alloc;
 	}
 	memset(pe->pe_forward, 0, WFO_PE_FORWARD_BYTES);
-	pe->uplink_states = dma_alloc_coherent(pe->dma_device, SZ_128K,
-					       &pe->uplink_states_dma,
-					       GFP_KERNEL);
-	if (!pe->uplink_states) {
-		ret = -ENOMEM;
-		goto err_alloc;
+	{
+		void *u;
+		dma_addr_t u_dma;
+		unsigned long flags;
+
+		u = dma_alloc_coherent(pe->dma_device, SZ_128K, &u_dma,
+				       GFP_KERNEL);
+		if (!u || !wfo_dma_in_kseg1(u_dma, SZ_128K)) {
+			if (u)
+				dma_free_coherent(pe->dma_device, SZ_128K,
+						  u, u_dma);
+			ret = -ENOMEM;
+			goto err_alloc;
+		}
+		memset(u, 0, SZ_128K);
+		mutex_lock(&pe->uplink_lock);
+		spin_lock_irqsave(&pe->lock, flags);
+		pe->uplink_states = u;
+		pe->uplink_states_dma = u_dma;
+		spin_unlock_irqrestore(&pe->lock, flags);
+		mutex_unlock(&pe->uplink_lock);
 	}
-	memset(pe->uplink_states, 0, SZ_128K);
 
 	pe->host_ops->quiesce_irq_napi(pe->host_ctx);
 	pe->scheduler_saved = wfo_read32(pe, R_AX_CTN_DRV_TXEN) & 0x3ffff;
@@ -6885,7 +7643,14 @@ static int wfo_attach(void *wfo_ctx)
 	}
 	pe->traffic_wmm.sample_ns = ktime_get_ns();
 
-	WRITE_ONCE(pe->running, true);
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&pe->lock, flags);
+		WRITE_ONCE(pe->running, true);
+		pe->a4_sync_stopped = false;
+		spin_unlock_irqrestore(&pe->lock, flags);
+	}
 	WRITE_ONCE(pe->attached, true);
 	wfo_sync_host_state(pe);
 
@@ -6944,6 +7709,8 @@ static int wfo_attach(void *wfo_ctx)
 	WRITE_ONCE(wfo_hb_seeded[1], false);
 	WRITE_ONCE(wfo_slow_strikes[0], 0);
 	WRITE_ONCE(wfo_slow_strikes[1], 0);
+	WRITE_ONCE(wfo_stall_strikes[0], 0);
+	WRITE_ONCE(wfo_stall_strikes[1], 0);
 
 	wfo_tx_open(pe);
 	wfo_rx_open(pe);
@@ -6959,7 +7726,7 @@ static int wfo_attach(void *wfo_ctx)
 err:
 	dev_err(pe->host_dma_dev, "RTL9617C PE WFO attach failed on radio%u: %d\n",
 		pe->slot, ret);
-	wfo_cleanup(pe, !hw_taken, false);
+	wfo_cleanup(pe, hw_taken, false, false);
 	return ret;
 err_alloc:
 	dev_err(pe->host_dma_dev,
@@ -6972,11 +7739,7 @@ err_alloc:
 				  pe->pe_forward, pe->pe_forward_dma);
 		pe->pe_forward = NULL;
 	}
-	if (pe->uplink_states) {
-		dma_free_coherent(pe->dma_device, SZ_128K,
-				  pe->uplink_states, pe->uplink_states_dma);
-		pe->uplink_states = NULL;
-	}
+	wfo_uplink_states_free(pe, true);
 	return ret;
 }
 
@@ -6986,7 +7749,7 @@ static void wfo_detach(void *wfo_ctx, bool restore_host)
 
 	if (!pe || !READ_ONCE(pe->attached))
 		return;
-	wfo_cleanup(pe, restore_host, false);
+	wfo_cleanup(pe, restore_host, restore_host, false);
 }
 
 static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
@@ -7049,9 +7812,12 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 		   pe->pe_captured, pe->pe_rx_delivered, pe->pe_rx_malformed,
 		   pe->pe_rdu_seen[0], pe->pe_rdu_seen[1]);
 	if (pe->tx.memory) {
-		u32 rpq_trace = get_unaligned_le32(pe->tx.memory +
-						   RTL_AX_RPQ_FAULT_TRACE);
+		u32 rpq_trace;
 		unsigned int channel;
+
+		dma_rmb();
+		rpq_trace = get_unaligned_le32(pe->tx.memory +
+					       RTL_AX_RPQ_FAULT_TRACE);
 
 		seq_printf(m, "pe1_mcast: requested=%u abi=%u registered=%u packets=%u bytes=%u submitted=%u revoked=%u slot=%u\n",
 			   mcast_m2u, pe_tx_mb_read(pe, RTL_AX_MC_VERSION * 4),
@@ -7150,6 +7916,7 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 		}
 	}
 	if (pe->rx.memory) {
+		dma_rmb();
 		seq_printf(m, "pe0_rx_mb: magic=%08x cmd=%u ack=%u cons=%u tag=%u hw_prod=%u arm=%u/%u cap=%u ul_fwd=%u vp=%08x ul_en=%u\n",
 			   pe_rx_mb_read(pe, 0), pe_rx_mb_read(pe, 12),
 			   pe_rx_mb_read(pe, 16), pe_rx_mb_read(pe, 324),
@@ -7166,6 +7933,21 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 			   pe_rx_mb_read(pe, 111 * 4),
 			   pe_rx_mb_read(pe, 113 * 4),
 			   pe_rx_mb_read(pe, 121 * 4));
+		{
+			const struct rtl_ax_rx_reorder_stats *rs =
+				(const struct rtl_ax_rx_reorder_stats *)
+				(pe->rx.memory + RTL_AX_RX_REORDER_STATS);
+
+			seq_printf(m, "pe0_reorder: held=%u peak=%u park=%u flush=%u timeout=%u bar=%u drop=%u ni_q=%u\n",
+				   get_unaligned_le32(&rs->held),
+				   get_unaligned_le32(&rs->peak),
+				   get_unaligned_le32(&rs->park),
+				   get_unaligned_le32(&rs->flush),
+				   get_unaligned_le32(&rs->timeout),
+				   get_unaligned_le32(&rs->bar),
+				   get_unaligned_le32(&rs->drop),
+				   get_unaligned_le32(&rs->ni_pending));
+		}
 		seq_printf(m, "pe0_a4: abi=%u frames=%u miss=%u entries=%u\n",
 			   pe_rx_mb_read(pe, RTL_AX_A4_VERSION * 4),
 			   pe_rx_mb_read(pe, RTL_AX_RX_A4_FRAMES * 4),
@@ -7212,14 +7994,22 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 				   pe->vifs[i].addr, pe->vifs[i].wifi_id);
 		}
 		for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
+			char dev_name[IFNAMSIZ];
+			unsigned long flags;
 			u8 *p;
 
 			if (!pe->peer_authorized[macid] || !pe->tx.memory)
 				continue;
+			spin_lock_irqsave(&pe->lock, flags);
+			strscpy(dev_name,
+				pe->peer_netdev[macid] ?
+				pe->peer_netdev[macid]->name : "none",
+				sizeof(dev_name));
+			spin_unlock_irqrestore(&pe->lock, flags);
 			p = pe->tx.memory + 0xd000 + macid * 32;
 			seq_printf(m, "peer[%u]: %pM vif=%s wid=%u ni=%u ul=%08x rate=%08x ra=%03x bw=%u asleep=%u q=%u tim=%02x ba0=%u preload=%u swd=%u caps=%08x w3=%08x w4=%08x w5=%08x amsdu=%08x tx_mbps=%u rx_mbps=%u a4=%u\n",
 				   macid, pe->tx.memory + 0xe400 + macid * 8,
-				   pe->peer_netdev[macid] ? pe->peer_netdev[macid]->name : "none",
+				   dev_name,
 				   pe->peer_wifi_id[macid],
 				   get_unaligned_le32(pe->tx.memory + 0x11a00 + macid * 4),
 				   pe->uplink_states ?
@@ -7791,7 +8581,7 @@ static const struct file_operations wfo_dbg_tcp_ack_opt_fops = {
 static int wfo_dbg_rx_reorder_show(struct seq_file *m, void *v)
 {
 	struct wfo_pe *pe = m->private;
-	u32 def_to = pe->slot ? 16000U : 4000U;
+	u32 def_to = 16000U;
 
 	mutex_lock(&pe->state_lock);
 	seq_printf(m, "timeout_us=%u\n",
@@ -7802,6 +8592,8 @@ static int wfo_dbg_rx_reorder_show(struct seq_file *m, void *v)
 		   pe->mib.rx_physts_interval_us ?: RTL_AX_RX_PHYSTS_INTERVAL_US);
 	seq_printf(m, "epp_gate=%u\n",
 		   pe->mib.rx_epp_gate ?: RTL_QM_EPP_GATE);
+	seq_printf(m, "rx_reorder_ring=%u\n",
+		   pe->mib.rx_reorder_ring ? 1U : 0U);
 	seq_printf(m, "uplink_enable=%u\n",
 		   pe->mib.uplink_enable ? 1U : 0U);
 	mutex_unlock(&pe->state_lock);
@@ -7863,11 +8655,19 @@ static ssize_t wfo_dbg_rx_reorder_write(struct file *file,
 			}
 			pe->mib.rx_physts_interval_us = val;
 		} else if (!strcmp(tok, "epp_gate")) {
-			if (val != 0 && (val < 64U || val > 496U)) {
+			if (val != 0 &&
+			    (val < 64U || val > max_t(u32, RTL_QM_EPP_ENTRIES, 640U))) {
 				ret = -EINVAL;
 				goto unlock;
 			}
 			pe->mib.rx_epp_gate = val;
+		} else if (!strcmp(tok, "rx_reorder_ring") ||
+			   !strcmp(tok, "reorder_ring")) {
+			if (val > 1U) {
+				ret = -EINVAL;
+				goto unlock;
+			}
+			pe->mib.rx_reorder_ring = val;
 		} else if (!strcmp(tok, "uplink_enable")) {
 			if (val > 1U) {
 				ret = -EINVAL;
@@ -8572,11 +9372,12 @@ static int wfo_dbg_watchdog_show(struct seq_file *m, void *v)
 		struct pe_probe_core_stats st = {};
 
 		pe_probe_get_core_stats(core, &st);
-		seq_printf(m, "pe%u: configured=%u running=%u fault=%u hb=%u last_hb=%u slow_strikes=%u exc_cause=0x%08x exc_epc=0x%08x exc_badvaddr=0x%08x\n",
+		seq_printf(m, "pe%u: configured=%u running=%u fault=%u hb=%u last_hb=%u slow_strikes=%u stall_strikes=%u exc_cause=0x%08x exc_epc=0x%08x exc_badvaddr=0x%08x\n",
 			   core, st.configured ? 1U : 0U,
 			   st.running ? 1U : 0U, st.fault ? 1U : 0U,
 			   st.heartbeat, READ_ONCE(wfo_last_hb[core]),
 			   READ_ONCE(wfo_slow_strikes[core]),
+			   READ_ONCE(wfo_stall_strikes[core]),
 			   st.exc_cause, st.exc_epc, st.exc_badvaddr);
 	}
 	return 0;
@@ -8744,6 +9545,8 @@ static int __init rtl9617c_wfo_init(void)
 	WRITE_ONCE(wfo_hb_seeded[1], false);
 	WRITE_ONCE(wfo_slow_strikes[0], 0);
 	WRITE_ONCE(wfo_slow_strikes[1], 0);
+	WRITE_ONCE(wfo_stall_strikes[0], 0);
+	WRITE_ONCE(wfo_stall_strikes[1], 0);
 	WRITE_ONCE(wfo_last_recover_jiffies, jiffies);
 
 	wfo_rec_wq = alloc_ordered_workqueue("rtl9617c-wfo-rec", 0);

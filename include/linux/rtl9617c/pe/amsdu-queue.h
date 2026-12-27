@@ -29,7 +29,7 @@ static inline unsigned int rtl_ax_amsdu_queue_policy(unsigned int bytes,
 	return bytes | num << 16 |
 		(limit << RTL_AX_AMSDU_SUBFRAMES_SHIFT) |
 		(bandwidth == 3 && tx > 1300 ? RTL_AX_AMSDU_BATCH : 0) |
-		(band5g && rx > 16 && rx < 680 && tx < 16 ? RTL_AX_AMSDU_SHORT_TIMER : 0);
+		(band5g && rx > 16 && tx < 16 ? RTL_AX_AMSDU_SHORT_TIMER : 0);
 }
 static inline unsigned int rtl_ax_amsdu_queue_ready(unsigned int policy,
 	unsigned int count, unsigned int bytes)

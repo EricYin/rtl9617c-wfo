@@ -42,7 +42,27 @@ struct packed_word { u32 value; } __attribute__((packed));
 #include "a4-db.h"
 #include <linux/rtl9617c-qm-layout.h>
 
-static const u32 txbd_indices[] = { 0x1058, 0x105c, 0x1060, 0x1064, 0x1078, 0x107c };
+/* Inline arithmetic helpers replace KSEG1 .rodata lookup tables. */
+static inline u32 pe_txbd_index(u32 ring)
+{
+	return 0x1058U + (ring << 2) + (ring >= 4 ? 0x10U : 0U);
+}
+static inline u32 pe_tx_channel(u32 ring)
+{
+	return ring + (ring >= 4 ? 4U : 0U);
+}
+static inline u32 pe_tid_ac(u32 tid)
+{
+	return (0xfa14U >> ((tid & 7U) << 1)) & 3U;
+}
+static inline u32 pe_tid_indicator(u32 tid)
+{
+	return (0xacU >> (tid & 7U)) & 1U;
+}
+static inline u32 pe_wp_next(u32 index)
+{
+	return index + 1 == RTL_AX_WP_TAGS ? 0 : index + 1;
+}
 
 static inline void sync(void) { __asm__ volatile("sync" ::: "memory"); }
 static inline void *uncached(u32 address) { return (void *)(address | 0xa0000000U); }
@@ -76,13 +96,11 @@ static void unaligned_word(u8 *out, u32 value)
 	((struct packed_word *)out)->value = value;
 }
 
-#ifdef PE_UPLINK
 static u32 __attribute__((section(".entry"), noinline)) mac_equal(const u8 *a, const u8 *b)
 {
 	return ((const struct packed_word *)a)->value == ((const struct packed_word *)b)->value &&
 		a[4] == b[4] && a[5] == b[5];
 }
-#endif
 
 static void address(u8 *out, u32 dma, u32 bytes, u32 last)
 {
@@ -91,12 +109,10 @@ static void address(u8 *out, u32 dma, u32 bytes, u32 last)
 	unaligned_word(out + 2, dma);
 }
 
-#ifdef PE_UPLINK
 static u32 big_word(const u8 *data)
 {
 	return __builtin_bswap32(*(const u32 *)data);
 }
-#endif
 
 static u32 ni_length(const u32 *entry, u32 buffer, u32 *head, u32 *tid)
 {
@@ -157,16 +173,6 @@ static void __attribute__((section(".entry_tail"), noinline)) pe_event_flush(vol
 	*softirq = 1;
 }
 
-#ifndef PE_UPLINK
-static void ni_buffered_event(volatile u32 *mailbox, u32 buffered)
-{
-	if (mailbox[65] == buffered) return;
-	mailbox[65] = buffered;
-	pe_event(mailbox);
-}
-
-#endif
-
 static void __attribute__((section(".entry"), noinline)) rpq_event(volatile u32 *mailbox)
 {
 	pe_event(mailbox);
@@ -191,12 +197,12 @@ static void __attribute__((section(".rxq"), noinline, minsize)) pe_rpq_fault(u8 
 
 static u32 ni_owner_available(u8 *memory)
 {
-	u32 *state = (void *)(memory + RTL_AX_TX_OWNER_STATE);
+	u32 *state = (void *)(pe_cached(memory) + RTL_AX_TX_OWNER_STATE);
 	return state[0] != state[1];
 }
 static u32 ni_owner(u8 *memory)
 {
-	u32 *state = (void *)(memory + RTL_AX_TX_OWNER_STATE);
+	u32 *state = (void *)(pe_cached(memory) + RTL_AX_TX_OWNER_STATE);
 	u32 id = ((u16 *)(pe_cached(memory) + RTL_AX_NI_FREE))[state[0] & (RTL_AX_NI_REQUESTS - 1)];
 	state[0]++;
 	return id;
@@ -205,9 +211,10 @@ static u32 ni_owner(u8 *memory)
 /* Same ownership key as factory wd_ring[channel].wp_tag[sequence]. */
 static u32 pe_wp_available(u8 *memory, u32 ring)
 {
-	u32 *state = (void *)(memory + RTL_AX_TX_OWNER_STATE);
-	u32 *map = (void *)(memory + RTL_AX_WP_TAG_MAP + ring * RTL_AX_WP_TAG_STRIDE * 4);
-	if (!ring) return (state[2] + 1) % RTL_AX_WP_TAGS != state[3];
+	u8 *cached = pe_cached(memory);
+	u32 *state = (void *)(cached + RTL_AX_TX_OWNER_STATE);
+	u32 *map = (void *)(cached + RTL_AX_WP_TAG_MAP + ring * RTL_AX_WP_TAG_STRIDE * 4);
+	if (!ring) return pe_wp_next(state[2]) != state[3];
 	u32 first = state[4 + ring], tag = first;
 	do {
 		if (!map[tag]) { state[4 + ring] = tag; return 1; }
@@ -217,24 +224,26 @@ static u32 pe_wp_available(u8 *memory, u32 ring)
 }
 static u32 pe_wp_take(u8 *memory, u32 ring, u32 id)
 {
-	u32 *state = (void *)(memory + RTL_AX_TX_OWNER_STATE);
-	u16 *free = (void *)(memory + RTL_AX_WP_FREE);
+	u8 *cached = pe_cached(memory);
+	u32 *state = (void *)(cached + RTL_AX_TX_OWNER_STATE);
+	u16 *free = (void *)(cached + RTL_AX_WP_FREE);
 	u32 tag = ring ? state[4 + ring] : free[state[2]];
-	*(u32 *)(memory + RTL_AX_WP_TAG_MAP + (ring * RTL_AX_WP_TAG_STRIDE + tag) * 4) = id + 1;
+	*(u32 *)(cached + RTL_AX_WP_TAG_MAP + (ring * RTL_AX_WP_TAG_STRIDE + tag) * 4) = id + 1;
 	if (ring) state[4 + ring] = tag + 1 == RTL_AX_WP_TAGS ? 1 : tag + 1;
-	else state[2] = (state[2] + 1) % RTL_AX_WP_TAGS;
+	else state[2] = pe_wp_next(state[2]);
 	if (rtl_ax_tx_id_is_ni(id))
-		*(u32 *)(pe_cached(memory) + RTL_AX_NI_COOKIES + (id - RTL_AX_NI_ID_BASE) * 4) = ring << 12 | tag;
+		*(u32 *)(cached + RTL_AX_NI_COOKIES + (id - RTL_AX_NI_ID_BASE) * 4) = ring << 12 | tag;
 	return tag;
 }
 static void pe_wp_release(u8 *memory, u32 cookie)
 {
+	u8 *cached = pe_cached(memory);
 	u32 ring = cookie >> 12, tag = cookie & 4095;
-	*(u32 *)(memory + RTL_AX_WP_TAG_MAP + (ring * RTL_AX_WP_TAG_STRIDE + tag) * 4) = 0;
+	*(u32 *)(cached + RTL_AX_WP_TAG_MAP + (ring * RTL_AX_WP_TAG_STRIDE + tag) * 4) = 0;
 	if (!ring) {
-		u32 *state = (void *)(memory + RTL_AX_TX_OWNER_STATE);
-		((u16 *)(memory + RTL_AX_WP_FREE))[state[3]] = tag;
-		state[3] = (state[3] + 1) % RTL_AX_WP_TAGS;
+		u32 *state = (void *)(cached + RTL_AX_TX_OWNER_STATE);
+		((u16 *)(cached + RTL_AX_WP_FREE))[state[3]] = tag;
+		state[3] = pe_wp_next(state[3]);
 	}
 }
 static u32 pe_report_ring(u32 report)
@@ -246,7 +255,7 @@ static u32 pe_report_id(u8 *memory, u32 report)
 {
 	u32 ring = pe_report_ring(report), tag = (report >> 16) & 4095;
 	if (ring == 6 || tag == RTL_AX_WP_TAG_INVALID) return ~0U;
-	u32 owner = *(u32 *)(memory + RTL_AX_WP_TAG_MAP + (ring * RTL_AX_WP_TAG_STRIDE + tag) * 4);
+	u32 owner = *(u32 *)(pe_cached(memory) + RTL_AX_WP_TAG_MAP + (ring * RTL_AX_WP_TAG_STRIDE + tag) * 4);
 	return owner - 1;
 }
 
@@ -254,101 +263,126 @@ static void __attribute__((noinline)) pe_rpq(volatile u32 *mailbox, u8 *memory)
 {
 	if (!mailbox[68]) return;
 	volatile u32 *bar = (void *)mailbox[2];
-	u32 consumer = mailbox[70], producer = mailbox[73];
-	volatile u32 *buffer = uncached(mailbox[68] + consumer * RTL_AX_RPQ_BUFFER_BYTES);
-	u32 info = buffer[0], tag = mailbox[71] == 8191 ? 1 : mailbox[71] + 1;
-	if (((info >> 16) & 8191) != tag) return;
-	if (((bar[0x121c / 4] >> 16) & 1023) == consumer) return;
-	sync();
-	u32 wd = buffer[1], type = (wd >> 24) & 15, bytes = wd & 0x3fff;
-	u32 offset = 4 + (wd & BIT(31) ? 32 : 16) + ((wd >> 14) & 3) * 2 + ((wd >> 28) & 7) * 16;
-	if ((wd & BIT(23)) && type != 1) offset += 4;
-	u32 written = info & 0x3fff, forwarded = 0, completed = mailbox[75];
-	u32 reports = 0, failures = 0, ps_done_event = 0;
-	u32 completion_start = mailbox[45], completion_write = completion_start;
-	u32 old = rtl_ax_rx_epoch_old(&mailbox[RTL_AX_PE_DFS_EPOCH + 1], consumer);
-	u8 *out = uncached(mailbox[72] + producer * RTL_AX_RPQ_BUFFER_BYTES);
-	if ((info & 0xc000) != 0xc000 || written > RTL_AX_RPQ_BUFFER_BYTES || offset > written || bytes > written - offset) {
-		pe_rpq_fault(memory, 1, info, wd, 0, 0, 0, consumer);
-		mailbox[77]++;
-	} else {
-		/* Stock dispatch recycles WPs separately from ordinary RX delivery.
-		 * Reserve ARM space only for reports that actually need it. Check
-		 * the whole packet before completing any WP in a mixed report. */
-		if (((producer + 1) & 255) == mailbox[74] && !(type == 8 && old)) {
-			if (type != 7) return;
-			for (u32 i = 0; i + 4 <= bytes; i += 4) {
-				u32 report = ((const struct packed_word *)((u8 *)buffer + offset + i))->value;
-				u32 id = pe_report_id(memory, report);
-				if (!rtl_ax_tx_id_is_ni(id)) return;
-				volatile u32 *owner = (void *)(memory + RTL_AX_NI_OWNERS + (id - RTL_AX_NI_ID_BASE) * 8);
-				u32 details = owner[1];
-				if (owner[0] && !(details & BIT(31)) &&
-				    ((details >> 8) & 127) == (report & 127) && (details & BIT(16))) return;
-			}
+	u32 consumer = mailbox[70], tag = mailbox[71];
+	u32 producer_start = mailbox[73], producer = producer_start;
+	u32 completed = mailbox[75], completion_start = mailbox[45], completion_write = completion_start;
+	u32 reports = 0, failures = 0, ps_done_event = 0, processed = 0;
+	u32 have_hw = 0, hw_prod = 0;
+	volatile u32 *last_buffer = 0;
+	u32 *completions = (void *)(pe_cached(memory) + RTL_AX_NI_COMPLETIONS);
+	volatile u32 *owners = (void *)(memory + RTL_AX_NI_OWNERS);
+
+	for (u32 batch = 0; batch < 16; batch++) {
+		volatile u32 *buffer = uncached(mailbox[68] + consumer * RTL_AX_RPQ_BUFFER_BYTES);
+		u32 info = buffer[0], next_tag = tag == 8191 ? 1 : tag + 1;
+		if (((info >> 16) & 8191) != next_tag) break;
+		if (!have_hw || hw_prod == consumer) {
+			hw_prod = (bar[0x121c / 4] >> 16) & 1023;
+			have_hw = 1;
+			if (hw_prod == consumer) break;
 		}
-		if (type == 8 && old) { /* Old channel's radar report. */ }
-		else if (type != 7) { header_copy(out, (const u8 *)buffer, written); forwarded = bytes; }
-		else for (u32 i = 0; i + 4 <= bytes; i += 4) {
-			u32 report = ((const struct packed_word *)((u8 *)buffer + offset + i))->value;
-			u32 id = pe_report_id(memory, report), status = (report >> 13) & 7;
-			if (id == ~0U) {
-				pe_rpq_fault(memory, 2, info, wd, report, 0, 0, consumer);
-				mailbox[77]++; continue;
-			}
-			if (!rtl_ax_tx_id_is_ni(id)) {
-				if (!forwarded) header_copy(out, (const u8 *)buffer, offset);
-				unaligned_word(out + offset + forwarded, (report & ~0x0fff0000U) | id << 16); forwarded += 4;
-				pe_wp_release(memory, pe_report_ring(report) << 12 | ((report >> 16) & 4095));
-				continue;
-			}
-			volatile u32 *owners = (void *)(memory + RTL_AX_NI_OWNERS);
-			u32 member = id - RTL_AX_NI_ID_BASE, details = owners[member * 2 + 1];
-			if (!owners[member * 2] || details & BIT(31) ||
-			    ((details >> 8) & 127) != (report & 127)) {
-				pe_rpq_fault(memory, 2, info, wd, report, owners[member * 2], details, consumer);
-				mailbox[77]++; continue;
-			}
-			if (details & BIT(16)) {
-				u32 generation = *(u32 *)(memory + RTL_AX_NI_GENERATIONS + member * 4);
-				volatile u32 *ps = (void *)(memory + 0xe800 + (report & 127) * 16);
-				/* A late old RPQ must not overwrite the current grant's completion. */
-				if (generation == ps[1]) {
-					volatile u32 *record = (void *)(memory + RTL_AX_NI_PS_DONE + (report & 127) * 8);
-					record[0] = generation;
-					sync(); record[1]++;
-					mailbox[65]++;
-					ps_done_event = 1;
+		sync();
+		u32 wd = buffer[1], type = (wd >> 24) & 15, bytes = wd & 0x3fff;
+		u32 offset = 4 + (wd & BIT(31) ? 32 : 16) + ((wd >> 14) & 3) * 2 + ((wd >> 28) & 7) * 16;
+		if ((wd & BIT(23)) && type != 1) offset += 4;
+		u32 written = info & 0x3fff, forwarded = 0;
+		u32 old = rtl_ax_rx_epoch_old(&mailbox[RTL_AX_PE_DFS_EPOCH + 1], consumer);
+		u8 *out = uncached(mailbox[72] + producer * RTL_AX_RPQ_BUFFER_BYTES);
+		if ((info & 0xc000) != 0xc000 || written > RTL_AX_RPQ_BUFFER_BYTES || offset > written || bytes > written - offset) {
+			pe_rpq_fault(memory, 1, info, wd, 0, 0, 0, consumer);
+			mailbox[77]++;
+		} else {
+			/* Stock dispatch recycles WPs separately from ordinary RX delivery.
+			 * Reserve ARM space only for reports that actually need it. Check
+			 * the whole packet before completing any WP in a mixed report. */
+			if (((producer + 1) & 255) == mailbox[74] && !(type == 8 && old)) {
+				if (type != 7) break;
+				u32 blocked = 0;
+				for (u32 i = 0; i + 4 <= bytes; i += 4) {
+					u32 report = ((const struct packed_word *)((u8 *)buffer + offset + i))->value;
+					u32 id = pe_report_id(memory, report);
+					if (!rtl_ax_tx_id_is_ni(id)) { blocked = 1; break; }
+					volatile u32 *owner = owners + (id - RTL_AX_NI_ID_BASE) * 2;
+					u32 details = owner[1];
+					if (owner[0] && !(details & BIT(31)) &&
+					    ((details >> 8) & 127) == (report & 127) && (details & BIT(16))) {
+						blocked = 1; break;
+					}
 				}
-				if (!forwarded) header_copy(out, (const u8 *)buffer, offset);
-				unaligned_word(out + offset + forwarded, (report & ~0x0fff0000U) | id << 16); forwarded += 4;
+				if (blocked) break;
 			}
-			owners[member * 2 + 1] = details | BIT(31) | status;
-			*(u32 *)(memory + RTL_AX_NI_COMPLETIONS + completion_write * 4) = member;
-			completion_write = (completion_write + 1) & RTL_AX_NI_COMPLETION_MASK;
-			reports++; failures += !!(status || (report & BIT(31)));
+			if (type == 8 && old) { /* Old channel's radar report. */ }
+			else if (type != 7) { header_copy(out, (const u8 *)buffer, written); forwarded = bytes; }
+			else for (u32 i = 0; i + 4 <= bytes; i += 4) {
+				u32 report = ((const struct packed_word *)((u8 *)buffer + offset + i))->value;
+				u32 id = pe_report_id(memory, report), status = (report >> 13) & 7;
+				if (id == ~0U) {
+					pe_rpq_fault(memory, 2, info, wd, report, 0, 0, consumer);
+					mailbox[77]++; continue;
+				}
+				if (!rtl_ax_tx_id_is_ni(id)) {
+					if (!forwarded) header_copy(out, (const u8 *)buffer, offset);
+					unaligned_word(out + offset + forwarded, (report & ~0x0fff0000U) | id << 16); forwarded += 4;
+					pe_wp_release(memory, pe_report_ring(report) << 12 | ((report >> 16) & 4095));
+					continue;
+				}
+				u32 member = id - RTL_AX_NI_ID_BASE, details = owners[member * 2 + 1];
+				if (!owners[member * 2] || details & BIT(31) ||
+				    ((details >> 8) & 127) != (report & 127)) {
+					pe_rpq_fault(memory, 2, info, wd, report, owners[member * 2], details, consumer);
+					mailbox[77]++; continue;
+				}
+				if (details & BIT(16)) {
+					u32 generation = *(u32 *)(memory + RTL_AX_NI_GENERATIONS + member * 4);
+					volatile u32 *ps = (void *)(memory + 0xe800 + (report & 127) * 16);
+					/* A late old RPQ must not overwrite the current grant's completion. */
+					if (generation == ps[1]) {
+						volatile u32 *record = (void *)(memory + RTL_AX_NI_PS_DONE + (report & 127) * 8);
+						record[0] = generation;
+						sync(); record[1]++;
+						mailbox[65]++;
+						ps_done_event = 1;
+					}
+					if (!forwarded) header_copy(out, (const u8 *)buffer, offset);
+					unaligned_word(out + offset + forwarded, (report & ~0x0fff0000U) | id << 16); forwarded += 4;
+				}
+				owners[member * 2 + 1] = details | BIT(31) | status;
+				completions[completion_write] = member;
+				completion_write = (completion_write + 1) & RTL_AX_NI_COMPLETION_MASK;
+				reports++; failures += !!(status || (report & BIT(31)));
+			}
+			if (forwarded) {
+				word(out + 4, (wd & ~0x3fffU) | forwarded);
+				producer = (producer + 1) & 255;
+			}
 		}
-		if (forwarded) {
-			word(out + 4, (wd & ~0x3fffU) | forwarded);
-			sync();
-			mailbox[73] = (producer + 1) & 255;
-			sync();
-			if (producer == mailbox[74]) rpq_event(mailbox);
-		}
+		buffer[0] = 0;
+		last_buffer = buffer;
+		consumer = (consumer + 1) & 255;
+		tag = next_tag;
+		processed++;
+	}
+	if (!processed) return;
+	if (producer != producer_start) {
+		sync();
+		mailbox[73] = producer;
+		sync();
+		if (producer_start == mailbox[74]) rpq_event(mailbox);
 	}
 	if (completion_write != completion_start) {
-		/* PE1 alone accounts NI completions; publish totals once per RPQ. */
+		/* PE1 alone accounts NI completions; publish totals once per RPQ batch. */
 		mailbox[75] = completed + reports;
 		if (failures) mailbox[76] += failures;
 		/* Publish completed owners before the local recycler consumes them. */
 		sync();
 		mailbox[45] = completion_write;
 	}
-	buffer[0] = 0;
-	mailbox[70] = (consumer + 1) & 255;
+	mailbox[70] = consumer;
 	mailbox[71] = tag;
+	/* Drain the last cleared RPQ tag to DDR across AXI before returning slots to PCIe. */
+	(void)last_buffer[0];
 	sync();
-	*(volatile u16 *)((u8 *)bar + 0x121c) = mailbox[70];
+	*(volatile u16 *)((u8 *)bar + 0x121c) = consumer;
 	bar[0x10b4 / 4] = BIT(2);
 	/* A peer/key waiter needs its completion even while other peers keep TX busy. */
 	if (ps_done_event || (mailbox[78] && mailbox[75] != completed)) rpq_event(mailbox);
@@ -361,19 +395,11 @@ static u32 ni_build_payload(volatile u32 *mailbox, u8 *memory,
 {
 	u32 flags = request[4], macid = flags >> 24, tid = flags & 7;
 	u32 frames = request[2] >> 24, header_bytes = (request[2] >> 16) & 63;
-	u32 *sequences = (void *)(memory +
-#ifdef PE_UPLINK
-		0x10000
-#else
-		0x3000
-#endif
-	);
+	u32 *sequences = (void *)(memory + 0x10000);
 	u32 sequence = sequences[macid * 8 + tid];
 	sequences[macid * 8 + tid] = (sequence + 1) & 0xfff;
 	const u32 *ethernet = uncached(request[8]
-#ifdef PE_UPLINK
 		- (request[9] & NI_PREFIX_READY ? 8 : 0) /* Prepared addresses precede Ethernet. */
-#endif
 	);
 	u32 da0 = ethernet[0], addresses = ethernet[1], sa = ethernet[2];
 	const u32 *local_ap = (const void *)(memory + RTL_AX_TX_PEER_BSSID + macid * 8);
@@ -420,9 +446,7 @@ static u32 ni_build_payload(volatile u32 *mailbox, u8 *memory,
 			u32 input = request[8 + n * 2], metadata = request[9 + n * 2];
 			u32 bytes = metadata & 65535;
 			u32 output = input - (n ? 8 + pad : lead);
-#ifdef PE_UPLINK
 			if (!(metadata & NI_PREFIX_READY))
-#endif
 				amsdu_prefix(uncached(input), bytes);
 			if (!n) {
 				u8 *out = uncached(output);
@@ -471,13 +495,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) arm_build_payload
 		/* Original normal and shortcut TX share sta->txseq_tid[]. */
 		u32 macid = flags >> 24, tid = flags & 7;
 		u32 head_bytes = (rate >> 24) ? (rate >> 24) : ((packet >> 16) & 63);
-		u32 *sequences = (void *)(memory +
-#ifdef PE_UPLINK
-			0x10000
-#else
-			0x3000
-#endif
-		);
+		u32 *sequences = (void *)(memory + 0x10000);
 		u32 *hdr_words = uncached(mailbox[14] + id * 128);
 		sequence = sequences[macid * 8 + tid];
 		sequences[macid * 8 + tid] = (sequence + 1) & 0xfff;
@@ -500,13 +518,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) arm_build_payload
 		u8 *ethernet = (void *)ethernet_words, *ap_address = (void *)ap_words;
 		const u8 *bssid = memory + 0xe400 + macid * 8;
 		u32 client = !!(flags & BIT(23));
-		u32 *sequences = (void *)(memory +
-#ifdef PE_UPLINK
-			0x10000
-#else
-			0x3000
-#endif
-		);
+		u32 *sequences = (void *)(memory + 0x10000);
 		u32 protected = !!(flags & (BIT(15) | BIT(16)));
 
 		sequence = sequences[macid * 8 + tid];
@@ -534,16 +546,25 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) arm_build_payload
 		mailbox[18] = id; mailbox[19] = flags; mailbox[20] = packet;
 		mailbox[21] = request[8];
 	}
+	if (segments > RTL_AX_TX_REQ_INLINE_SEGMENTS + 1)
+		segments = RTL_AX_TX_REQ_INLINE_SEGMENTS + 1;
 	for (u32 segment = 0; segment < segments; segment++) {
 		u32 index = rtl_ax_tx_req_dma_word(segment);
 		u32 seg_addr = request[index];
 		u32 bytes = request[index + 1];
-		if (!segment && flags & BIT(18)) { seg_addr += 14; bytes -= 14; }
-		if (!segment && (flags & BIT(22)) && !(rate >> 24)) {
-			u32 header_bytes = (packet >> 16) & 63;
-			seg_addr += header_bytes; bytes -= header_bytes;
+		if (!segment) {
+			u32 strip = 0;
+			if (flags & BIT(18)) strip += 14;
+			if ((flags & BIT(22)) && !(rate >> 24))
+				strip += (packet >> 16) & 63;
+			if (bytes >= strip) {
+				seg_addr += strip;
+				bytes -= strip;
+			} else {
+				bytes = 0;
+			}
 		}
-		while (bytes) {
+		while (bytes && used <= 120) {
 			u32 length = bytes > 2047 ? 2047 : bytes;
 			u32 last = segment + 1 == segments && bytes == length;
 			page[used] = length;
@@ -560,7 +581,6 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) arm_build_payload
 static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 	volatile u32 *mailbox, u8 *memory, const u32 *request, u32 *next_producer)
 {
-	static const u32 channels[] = { 0, 1, 2, 3, 8, 9 };
 	u32 ni_packet = rtl_ax_tx_id_is_ni(request[0]), ni_frames = ni_packet ? request[2] >> 24 : 1;
 	u32 id = request[0], ring_info = request[1], packet = request[2];
 	u32 rate = request[3], flags = request[4], aggregation = request[5];
@@ -593,12 +613,13 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 		sequence = arm_build_payload(mailbox, memory, request, page,
 					     id, packet, rate, flags, &used, &count);
 	}
+	if (used > 126) used = 126;
 	/* A header-only ARM frame also needs a terminating address entry. */
-	page[used - 5] |= 0x80;
+	if (count) page[used - 5] |= 0x80;
 	/* Address entries are six bytes; keep the rounded final DDR word zero. */
 	page[used] = page[used + 1] = 0;
 	/* WD_PAGE stays set in both layouts, but short WD has no WDINFO. */
-	u32 dw0 = BIT(7) | channels[ring] << 16 | (short_wd ? 0 : BIT(22)) |
+	u32 dw0 = BIT(7) | pe_tx_channel(ring) << 16 | (short_wd ? 0 : BIT(22)) |
 		(((packet >> 16) & 63) / 2) << 11 | ((flags & BIT(13)) ? BIT(31) : 0);
 	u32 dw1 = count << 26, dw4 = 0, dw5 = 0;
 	u32 dw10 = aggregate ? ((aggregation >> 8) & 7) << 18 : 0;
@@ -679,7 +700,6 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 	return ring;
 }
 
-#ifdef PE_UPLINK
 /* A selected NI request may wait on PCIe credits after disassociation.
  * Undo the AC admission and recycle its existing owner without a WP tag.
  * Return false while an earlier discard is still awaiting EQ credit.
@@ -711,7 +731,7 @@ static void __attribute__((section(".rxq"), noinline, minsize)) pe_tx_publish(vo
 		 * batch: ARM and NI WP limits alone do not bound its TXBD use. */
 		if (!(checked & BIT(ring))) {
 			volatile u32 *bar = (void *)mailbox[2];
-			u32 hardware = (bar[txbd_indices[ring] / 4] >> 16) & RTL_AX_TX_MASK;
+			u32 hardware = (bar[pe_txbd_index(ring) / 4] >> 16) & RTL_AX_TX_MASK;
 			u32 producer = mailbox[24] ? mailbox[32 + ring] : (request[1] >> 8) & RTL_AX_TX_MASK;
 			room[ring] = (hardware - producer - 1) & RTL_AX_TX_MASK;
 			checked |= BIT(ring);
@@ -740,7 +760,7 @@ static void __attribute__((section(".rxq"), noinline, minsize)) pe_tx_publish(vo
 		u32 last = (producers[ring] - 1) & RTL_AX_TX_MASK;
 		(void)*(volatile u32 *)uncached(mailbox[11] + (ring * RTL_AX_TX_ENTRIES + last) * 8 + 4);
 		sync();
-		*(volatile u16 *)(mailbox[2] + txbd_indices[ring]) = producers[ring];
+		*(volatile u16 *)(mailbox[2] + pe_txbd_index(ring)) = producers[ring];
 	}
 	sync();
 	mailbox[RTL_AX_TX_PUBLISH_READ] = read;
@@ -777,39 +797,12 @@ static void __attribute__((section(".rxq"), noinline)) pe_prof_end(
 
 #include "rtl9617c-radio-uplink.h"
 #include "rtl9617c-radio-downlink.h"
-#else
-static void __attribute__((section(".rxq"), noinline)) pe_rxq(volatile u32 *mailbox)
-{
-	if (!mailbox[80]) return;
-	volatile u32 *bar = (void *)mailbox[2];
-	u32 returned = mailbox[83], scan = mailbox[81];
-	/* ARM finishes its synchronous frame callback before releasing this slot.
-	 * Only PE clears the tag and returns the physical RXBD to PCIe. */
-	while (returned != mailbox[84]) {
-		*(volatile u32 *)uncached(mailbox[80] + returned * 12288) = 0;
-		returned = (returned + 1) & 255;
-	}
-	if (returned != mailbox[83]) {
-		mailbox[83] = returned;
-		sync();
-		*(volatile u16 *)((u8 *)bar + 0x1218) = returned;
-	}
-	if (((bar[0x1218 / 4] >> 16) & 1023) == scan) return;
-	u32 info = *(volatile u32 *)uncached(mailbox[80] + scan * 12288);
-	u32 tag = mailbox[82] == 8191 ? 1 : mailbox[82] + 1;
-	if (((info >> 16) & 8191) != tag) return;
-	mailbox[82] = tag;
-	mailbox[86]++;
-	sync();
-	mailbox[81] = (scan + 1) & 255;
-	if (scan == mailbox[84]) pe_event(mailbox);
-}
-#endif
 
 static void __attribute__((section(".rxq"), noinline)) ni_recycle(volatile u32 *mailbox, u8 *memory)
 {
 	volatile u32 *ni = (void *)0xb0000000;
 	volatile u32 *owners = (void *)(memory + RTL_AX_NI_OWNERS);
+	u8 *cached = pe_cached(memory);
 	/* ARM changes the EQ/CPU assignment only while this radio is paused. */
 	u32 eq = mailbox[117];
 	volatile u32 *push = ni + mailbox[116] / 4;
@@ -819,55 +812,53 @@ static void __attribute__((section(".rxq"), noinline)) ni_recycle(volatile u32 *
 		u32 dropped = mailbox[47], consumer = mailbox[46];
 		if (!dropped && consumer == mailbox[45]) break;
 		sync();
-		u32 id = dropped ? dropped - 1 : *(u32 *)(memory + RTL_AX_NI_COMPLETIONS + consumer * 4);
+		u32 id = dropped ? dropped - 1 : *(u32 *)(cached + RTL_AX_NI_COMPLETIONS + consumer * 4);
 		u32 buffer = owners[id * 2], returned = 0;
 		/* PE-private copies must never be pushed into the NI EQ.
 		 * They are always single-frame chains, including on revocation.
 		 */
 		u32 offset = buffer - (((u32)memory & 0x1fffffffU) + RTL_AX_MC_POOL);
 		if (offset < RTL_AX_MC_SLOTS * RTL_AX_MC_STRIDE) {
+			owners[id * 2] = 0;
+			sync();
 			mailbox[RTL_AX_MC_BUSY] &= ~BIT(offset / RTL_AX_MC_STRIDE);
 			buffer = 0;
 			returned = 1;
 		} else if (!credit) {
 			credit = ni[(0x6328 + eq * 4) / 4] & 0x3fff;
 		}
-		/* A WP owns one completed MPDU. Account its BID chain together,
-		 * retaining the unreturned suffix when either hardware credit stalls. */
+		/* A WP owns one completed MPDU. Advance owners[] and break the link
+		 * BEFORE pushing each BID to hardware EQ so a mid-loop halt/fault can
+		 * never cause recovery to double-push an already-recycled BID. */
 		while (buffer) {
 			if (!credit || !(push[0] & BIT(31))) break;
-			/* The owner acquire or preceding PUSH fence orders this link. */
-			u32 next = *(u32 *)uncached(buffer);
+			volatile u32 *link = uncached(buffer);
+			u32 next = *link;
+			*link = 0;
+			owners[id * 2] = next;
+			(void)owners[id * 2];
+			sync();
 			push[1] = buffer | eq;
 			buffer = next; returned++; credit--;
 			sync();
 		}
 		if (!returned) break;
-		owners[id * 2] = buffer;
 		recycled += returned;
-#ifdef PE_UPLINK
 		u32 macid = (owners[id * 2 + 1] >> 8) & 127;
-		if (macid) {
-			u32 tid = *(u32 *)(memory + RTL_AX_NI_TIDS + id * 4) & 7;
+		u32 tid = macid ? (*(u32 *)(cached + RTL_AX_NI_TIDS + id * 4) & 7) : 0;
+		if (macid)
 			*(u32 *)(memory + NI_TID_PENDING + (macid * 8 + tid) * 4) -= returned;
-		}
-#endif
 		if (buffer) break;
-#ifdef PE_UPLINK
-		if (!dropped && macid) {
-			static const u8 ac[8] = {0, 1, 1, 0, 2, 2, 3, 3};
-			u32 tid = *(u32 *)(memory + RTL_AX_NI_TIDS + id * 4) & 7;
-			(*(u32 *)(memory + RTL_AX_TX_NI_AC_PENDING + (macid * 4 + ac[tid]) * 4))--;
-		}
-#endif
+		if (!dropped && macid)
+			(*(u32 *)(memory + RTL_AX_TX_NI_AC_PENDING + (macid * 4 + pe_tid_ac(tid)) * 4))--;
 		owners[id * 2 + 1] = 0;
 		released++;
 		if (dropped) mailbox[47] = 0;
 		if (id != RTL_AX_NI_DISCARD) {
 			if (!dropped)
-				pe_wp_release(memory, *(u32 *)(pe_cached(memory) + RTL_AX_NI_COOKIES + id * 4));
-			u32 *state = (void *)(memory + RTL_AX_TX_OWNER_STATE);
-			((u16 *)(pe_cached(memory) + RTL_AX_NI_FREE))[state[1] & (RTL_AX_NI_REQUESTS - 1)] = id;
+				pe_wp_release(memory, *(u32 *)(cached + RTL_AX_NI_COOKIES + id * 4));
+			u32 *state = (void *)(cached + RTL_AX_TX_OWNER_STATE);
+			((u16 *)(cached + RTL_AX_NI_FREE))[state[1] & (RTL_AX_NI_REQUESTS - 1)] = id;
 			state[1]++;
 			if (!dropped) mailbox[46] = (consumer + 1) & RTL_AX_NI_COMPLETION_MASK;
 		}
@@ -897,16 +888,16 @@ static u32 __attribute__((noinline, minsize)) wfo_calc_permille(u32 busy, u32 to
 
 static u32 __attribute__((section(".rxq"), noinline)) pe0_service_slot(
 	volatile u32 *mailbox, u8 *memory, const u32 *addresses, u32 *rx_poll_p,
-	u32 *win_busy, u32 *sample_now, u32 *have_now)
+	u32 prof_on, u32 *win_busy, u32 *sample_now, u32 *have_now)
 {
+	if (!mailbox[80]) return 0;
 	u32 rd0 = mailbox[RTL_AX_RX_WORK_READ];
 	u32 wr0 = mailbox[RTL_AX_RX_WORK_WRITE];
 	u32 pr0 = mailbox[RTL_AX_RX_WORK_PROCESS];
 	u32 sub0 = mailbox[90];
 	u32 slot_tag = (((*(volatile u32 *)uncached(addresses[
-		*(u32 *)(memory + RTL_AX_RX_SLOT_MAP + mailbox[81] * 4)]) >> 16) & 8191) ==
+		*(u32 *)(pe_cached(memory) + RTL_AX_RX_SLOT_MAP + mailbox[81] * 4)]) >> 16) & 8191) ==
 		(mailbox[82] == 8191 ? 1 : mailbox[82] + 1));
-	u32 prof_on = ((const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB))->prof_enable;
 	volatile struct rtl_ax_pe_prof *prof = (void *)(memory + RTL_AX_PE_PROF);
 
 	if (rd0 != wr0 || pr0 != wr0 || slot_tag) {
@@ -959,11 +950,11 @@ static u32 __attribute__((section(".rxq"), noinline)) pe0_service_slot(
 }
 
 static u32 __attribute__((section(".rxq"), noinline)) pe1_check_hint(
-	volatile u32 *mailbox, u32 consumer)
+	volatile u32 *mailbox, u32 consumer, u32 swq_idle)
 {
 	if (consumer != mailbox[8] ||
 	    mailbox[RTL_AX_TX_PUBLISH_WRITE] != mailbox[RTL_AX_TX_PUBLISH_READ] ||
-	    mailbox[38])
+	    (mailbox[38] && !swq_idle))
 		return 1;
 	if (mailbox[30] && (mailbox[47] || mailbox[46] != mailbox[45]))
 		return 1;
@@ -1045,13 +1036,16 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 {
 	u32 slot = 1;
 	u32 contexts[2] = {}, generations[2] = {}, commands[2] = {};
-#ifdef PE_UPLINK
-	u32 rx_poll[2] = {}, first_stage_tsf[2] = {}, staged_arm[2] = {};
-	/* PE0's RX addresses and PE1's selected requests fit in their private DMEM. */
-	union {
-		u32 tx_requests[2][16][RTL_AX_TX_REQ_WORDS];
-		u32 rx_addresses[2][RTL_AX_RX_BUFFERS];
-	} local;
+	u32 rx_poll[2] = {}, first_stage_tsf[2] = {}, staged_arm[2] = {}, swq_idle[2] = {};
+	u32 active_peers[2][4] = {};
+	/* PE1 keeps selected TX requests in private DMEM; PE0 caches
+	 * rx_addresses in pe_cached(memory) + RTL_AX_RX_ADDR_CACHE so the
+	 * 8 KiB Taroko DMEM stack keeps >5 KiB headroom for BA reordering. */
+#if PE_TX_CORE
+	u32 tx_requests_storage[2][16][RTL_AX_TX_REQ_WORDS];
+	u32 (*tx_requests)[16][RTL_AX_TX_REQ_WORDS] = tx_requests_storage;
+#else
+	u32 (*tx_requests)[16][RTL_AX_TX_REQ_WORDS] = 0;
 #endif
 	u32 cp0;
 
@@ -1070,9 +1064,9 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 
 	control[0] = 0x50455744;
 	u32 win_start = wfo_hw_ns(), hb_start = win_start, prev_ns = win_start, win_busy = 0;
-	u32 idle_polls = 0, fallback_loops = 0;
+	u32 idle_polls = 0, active_polls = 0, fallback_loops = 0;
 	for (;;) {
-		u32 did_work = 0, sample_now = 0, have_now = 0;
+		u32 did_work = 0, sample_now = 0, have_now = 0, slot_prof_on = 0;
 		slot ^= 1;
 		u32 generation = control[142 + slot];
 		/* Only a generation change publishes or withdraws a context. */
@@ -1082,9 +1076,9 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 			contexts[slot] = control[140 + slot];
 			generations[slot] = generation;
 			commands[slot] = 0;
-#ifdef PE_UPLINK
 			staged_arm[slot] = 0;
-#endif
+			swq_idle[slot] = 0;
+			for (u32 w = 0; w < 4; w++) active_peers[slot][w] = 0;
 			control[144 + slot] = generation;
 		}
 		u32 context = contexts[slot];
@@ -1102,249 +1096,126 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 			sync(); mailbox[0] = 0x50455744;
 		}
 		u32 command = mailbox[3];
-#ifdef PE_UPLINK
+		/* PE1 serializes notifications from both cores on SOFT1 even while TX is paused. */
+		if (PE_TX_CORE && mailbox[RTL_AX_RX_EVENT_CONTEXT])
+			pe_event_flush(uncached(mailbox[RTL_AX_RX_EVENT_CONTEXT]));
 		/* PE1 finishes its selected MPDUs before acknowledging a pause. */
 		if (PE_TX_CORE && !(command & 1) && command != commands[slot]) {
-			/* Revoked staged frames use the same single discard slot as
-			 * admission drops. Service it even while draining for pause.
-			 */
-			if (mailbox[47]) ni_recycle(mailbox, memory);
-			pe_tx_publish(mailbox, 16, local.tx_requests[slot]);
+			/* Keep RPQ, events, and NI recycling alive during pause-drain so WP
+			 * tags and TXBDs can always free up and pause can never deadlock. */
+			pe_rpq(mailbox, memory);
+			pe_event_flush(mailbox);
+			if (mailbox[30] || mailbox[47]) ni_recycle(mailbox, memory);
+			pe_tx_publish(mailbox, 16, tx_requests[slot]);
 			if (mailbox[47]) goto next_slot;
 			if (mailbox[RTL_AX_TX_PUBLISH_READ] != mailbox[RTL_AX_TX_PUBLISH_WRITE]) goto next_slot;
 			staged_arm[slot] = 0;
 		}
-#endif
 		if (command != commands[slot]) {
 			pe_cache_flush();
-#ifdef PE_UPLINK
 			if (!PE_TX_CORE && (command & 1) && mailbox[80]) {
 				sync();
 				const u32 *addresses = uncached(mailbox[80]);
+				u32 *addr_cache = (void *)(pe_cached(memory) + RTL_AX_RX_ADDR_CACHE);
 				for (u32 id = 0; id < RTL_AX_RX_BUFFERS; id++)
-					local.rx_addresses[slot][id] = addresses[id];
+					addr_cache[id] = addresses[id];
 			}
-#endif
+			if (PE_TX_CORE) {
+				swq_idle[slot] = 0;
+				for (u32 w = 0; w < 4; w++) active_peers[slot][w] = 0;
+			}
 			/* Complete the previous turn before acknowledging a pause. */
 			sync();
 			mailbox[4] = command;
 			commands[slot] = command;
 		}
-		u32 ni_packet = 0;
-#ifndef PE_UPLINK
-		u32 ni_buffer = 0;
-#endif
-		u32 ni_frames = 1;
-#ifdef PE_UPLINK
-		u32 *ni_request;
-#else
-		u32 ni_request[RTL_AX_TX_REQ_WORDS];
-#endif
-		#ifndef PE_UPLINK
-		volatile u32 *ni = (void *)0xb0000000;
-		volatile u32 *owners = (void *)(memory + RTL_AX_NI_OWNERS);
-#endif
 		if (!(command & 1)) {
 			goto next_slot;
 		}
-#ifdef PE_UPLINK
-		if (!PE_TX_CORE) {
-			did_work = pe0_service_slot(mailbox, memory, local.rx_addresses[slot],
-						    &rx_poll[slot], &win_busy, &sample_now, &have_now);
-			goto next_slot;
-		}
-		/* PE1 serializes notifications from both cores on SOFT1. */
-		if (mailbox[RTL_AX_RX_EVENT_CONTEXT])
-			pe_event_flush(uncached(mailbox[RTL_AX_RX_EVENT_CONTEXT]));
 		const volatile struct rtl_ax_pe_mib *mib =
 			(const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB);
+		u32 prof_on = mib->prof_enable;
+		slot_prof_on = prof_on;
+		if (!PE_TX_CORE) {
+			did_work = pe0_service_slot(mailbox, memory,
+						    (const u32 *)(pe_cached(memory) + RTL_AX_RX_ADDR_CACHE),
+						    &rx_poll[slot], prof_on, &win_busy, &sample_now, &have_now);
+			goto next_slot;
+		}
 		volatile struct rtl_ax_pe_prof *prof =
 			(volatile struct rtl_ax_pe_prof *)(memory + RTL_AX_PE_PROF);
-		u32 prof_on = mib->prof_enable;
 		u32 rp0 = mailbox[70], rec0 = mailbox[29], sent0 = mailbox[28];
 		u32 comp0 = mailbox[45], rpt0 = mailbox[75], swq0 = mailbox[38];
 		u32 pw0 = mailbox[RTL_AX_TX_PUBLISH_WRITE], pr0 = mailbox[RTL_AX_TX_PUBLISH_READ];
-		u32 pe1_hint = pe1_check_hint(mailbox, consumer);
+		u32 pe1_hint = pe1_check_hint(mailbox, consumer, swq_idle[slot]);
 		u32 t0 = pe1_hint ? wfo_hw_ns() : 0;
 		u32 pt0 = (prof_on && pe1_hint) ? t0 : 0;
-#endif
 		pe_rpq(mailbox, memory);
-#ifdef PE_UPLINK
 		if (pt0 && mailbox[70] != rp0)
 			pe_prof_end(&prof->pe1.rpq, pt0);
-#endif
-#ifndef PE_UPLINK
-		for (u32 budget = 0; budget < 16; budget++) {
-			u32 before = mailbox[81] | mailbox[RTL_AX_RX_WORK_PROCESS] << 8;
-			pe_rxq(mailbox);
-			if ((mailbox[81] | mailbox[RTL_AX_RX_WORK_PROCESS] << 8) == before) break;
-		}
-#endif
 		pe_event_flush(mailbox);
-#ifdef PE_UPLINK
 		if (mailbox[24]) ni_ps_scan(mailbox, memory);
-#endif
-		if (mailbox[30]) {
-#ifdef PE_UPLINK
+		if (mailbox[30] || mailbox[47]) {
 			u32 pt = prof_on ? wfo_hw_ns() : 0;
 			ni_recycle(mailbox, memory);
 			if (prof_on)
 				pe_prof_end(&prof->pe1.recycle, pt);
-#else
-			ni_recycle(mailbox, memory);
-#endif
 		}
 		u32 arm_producer = mailbox[8];
-#ifdef PE_UPLINK
 		/* An idle non-offloaded radio still services reports and events,
 		 * but has no NI queues or selected requests to build/publish. */
 		if (!mailbox[24] && consumer == arm_producer &&
 		    mailbox[RTL_AX_TX_PUBLISH_READ] == mailbox[RTL_AX_TX_PUBLISH_WRITE]) goto pe1_account;
-#endif
 		/* Acquire only the sampled ARM prefix; later arrivals wait for the
 		 * next turn's barrier instead of entering this batch unsynchronized. */
 		sync();
 		/* Stock phl_handle_pending_wd publishes a completed TXBD batch.
 		 * Bound each radio's turn so RPQ, events and the other radio still run. */
-#ifndef PE_UPLINK
-		u32 publish = 0, producers[6];
-#endif
-#ifdef PE_UPLINK
-		for (u32 burst = 0; burst < TX_BURST; burst++)
-#endif
-		{
-#ifdef PE_UPLINK
+		u32 ni_selected = 0;
+		for (u32 burst = 0; burst < TX_BURST; burst++) {
 			if (((mailbox[RTL_AX_TX_PUBLISH_WRITE] + 1) & 15) == mailbox[RTL_AX_TX_PUBLISH_READ]) goto publish_tx;
 			/* PE1 is both producer and consumer: build NI requests directly
 			 * in the reserved slot while retaining the publish barrier. */
-			ni_request = local.tx_requests[slot][mailbox[RTL_AX_TX_PUBLISH_WRITE]];
-#endif
-			ni_packet = 0; ni_frames = 1;
+			u32 *ni_request = tx_requests[slot][mailbox[RTL_AX_TX_PUBLISH_WRITE]];
+			u32 ni_packet = 0;
 			const u32 *request = (void *)(memory + REQUEST_BASE + consumer * 128);
 			if (consumer == arm_producer) {
 				if (!mailbox[24]) goto publish_tx;
-#ifdef PE_UPLINK
 				/* Share admission work across this bounded publish turn;
 				 * refill early if selections consume the queued input. */
 				if (!burst || mailbox[38] < 8) {
 					u32 pt = prof_on ? wfo_hw_ns() : 0;
-					u32 ingested = ni_ingest(mailbox, memory);
+					u32 ingested = ni_ingest(mailbox, memory, active_peers[slot]);
 					if (prof_on && ingested)
 						pe_prof_end(&prof->pe1.ni_ingest, pt);
 				}
 				{
 					u32 pt = prof_on ? wfo_hw_ns() : 0;
-					ni_frames = ni_select(mailbox, memory, ni_request);
+					u32 ni_frames = ni_select(mailbox, memory, ni_request);
 					if (prof_on && ni_frames)
 						pe_prof_end(&prof->pe1.ni_select, pt);
+					if (!ni_frames) goto publish_tx;
+					ni_selected = 1;
 				}
-				if (!ni_frames) goto publish_tx;
-#else
-				u32 queued = ((ni[0x7060 / 4] - mailbox[26]) & 1023) / 8;
-				mailbox[38] = queued;
-				volatile u32 *ps = (void *)(memory + 0xe800 + mailbox[27] * 16);
-				ni_buffered_event(mailbox, queued && ps[0] && mailbox[62] != mailbox[27]);
-				if (!queued || !ni_owner_available(memory) || mailbox[47]) continue;
-				u32 asleep = ps[0], grant = ps[1];
-				u32 retired = mailbox[62] == mailbox[27];
-				if (!asleep) ps[2] = grant;
-				if (!retired && asleep && grant == ps[2]) continue;
-				sync();
-				u32 id = RTL_AX_NI_DISCARD;
-				const u32 *entry = uncached(mailbox[25] + mailbox[26]);
-				ni_buffer = entry[0] & 0xffffff80;
-				u32 header, length = ni_length(entry, ni_buffer, &header, 0);
-				/* One EPP owns one 2 KiB BID; never gather past that DMA allocation. */
-				if (retired || (entry[0] & 0x50) != 0x50 || length < 14 || length > RTL_QM_DATA_BYTES - header) {
-					owners[id * 2] = ni_buffer;
-					owners[id * 2 + 1] = BIT(31);
-					*(u32 *)uncached(ni_buffer) = 0;
-					mailbox[47] = id + 1;
-					mailbox[30]++;
-					if (retired) mailbox[63]++;
-					else mailbox[40]++;
-					mailbox[26] = (mailbox[26] + 8) & 1023;
-					sync(); ni[0x7160 / 4] = mailbox[26];
-					if (mailbox[78]) pe_event(mailbox);
-					continue;
-				}
-				/* Reserve the tag before consuming an EPP in the direct path. */
-				if (!pe_wp_available(memory, 0)) continue;
-				id = ni_owner(memory);
-				const u32 *peer = (void *)(memory + 0xd000 + mailbox[27] * 32);
-				for (u32 i = 0; i < 8; i++) ni_request[i] = peer[i];
-				ni_request[4] &= ~0x1fffU;
-				if (asleep) {
-					ni_request[4] |= (queued > 1 || (ps[3] & 2) ? BIT(19) : 0) |
-						(ps[3] & 1 ? BIT(20) : 0);
-					ps[2] = grant;
-					*(u32 *)(memory + RTL_AX_NI_GENERATIONS + id * 4) = grant;
-					mailbox[39]++;
-				}
-				ni_request[0] = RTL_AX_NI_ID_BASE + id;
-				ni_request[1] = 0;
-				u32 caps = *(u32 *)(memory + 0xe200 + mailbox[27] * 4);
-				if (caps & BIT(17)) ni_request[3] |= BIT(20);
-				u32 probe = (mailbox[56] >> 5) & 15;
-				if (!(caps & BIT(17)) && !asleep && !(mailbox[56] & 31) && (caps & BIT(probe))) {
-					ni_request[3] = 0x80 | probe | (caps & BIT(16) ? BIT(12) : 0) | BIT(19);
-				}
-				ni_request[2] = (ni_request[2] & 0x3f0000) | BIT(24) |
-					(length + ((ni_request[2] >> 16) & 63) + 8 - 14);
-				ni_request[8] = ni_buffer + RTL_QM_HEADROOM + header;
-				ni_request[9] = length;
-				owners[id * 2] = ni_buffer;
-				owners[id * 2 + 1] = (asleep ? BIT(16) : 0) | mailbox[27] << 8 |
-					((ni_request[5] >> 16) & 127) << 17 | BIT(15);
-				*(u32 *)uncached(ni_buffer) = 0;
-				if (!asleep && queued > 1 &&
-				    ((ni_request[2] >> 16) & 63) == 26 && !(ni_request[3] & BIT(19))) {
-					const u32 *second = uncached(mailbox[25] + ((mailbox[26] + 8) & 1023));
-					u32 buffer2 = second[0] & 0xffffff80, head2;
-					u32 bytes2 = ni_length(second, buffer2, &head2, 0);
-					u32 pad = (0U - length - 8) & 3;
-					if ((second[0] & 0x50) == 0x50 && bytes2 >= 14 && bytes2 <= RTL_QM_DATA_BYTES - head2 &&
-					    length + bytes2 + 16 + pad <= (caps >> 18)) {
-						ni_request[4] |= BIT(21);
-						ni_request[2] = BIT(25) | 26U << 16 | (26 + length + bytes2 + 16 + pad);
-						ni_request[10] = buffer2 + RTL_QM_HEADROOM + head2;
-						ni_request[11] = bytes2;
-						*(u32 *)uncached(ni_buffer) = buffer2;
-						*(u32 *)uncached(buffer2) = 0;
-						ni_frames = 2;
-					}
-				}
-				mailbox[30]++;
-				mailbox[26] = (mailbox[26] + ni_frames * 8) & 1023;
-				mailbox[38] = queued - ni_frames;
-				sync(); ni[0x7160 / 4] = mailbox[26];
-#endif
 				request = ni_request; ni_packet = 1;
 			}
-#ifdef PE_UPLINK
 			{
 				u32 write = mailbox[RTL_AX_TX_PUBLISH_WRITE];
 				u32 words = rtl_ax_tx_req_words(request[2] >> 24);
-				u32 *out = local.tx_requests[slot][write];
+				u32 *out = tx_requests[slot][write];
 				if (request != out)
 					for (u32 i = 0; i < words; i++) out[i] = request[i];
-				if (ni_packet && write == mailbox[RTL_AX_TX_PUBLISH_READ])
-					first_stage_tsf[slot] = *(volatile u32 *)(mailbox[2] + 0xc438);
+				if (ni_packet) {
+					if (write == mailbox[RTL_AX_TX_PUBLISH_READ])
+						first_stage_tsf[slot] = *(volatile u32 *)(mailbox[2] + 0xc438);
+					if (request[9] & (NI_TCP_ACK | NI_M2U))
+						staged_arm[slot] = 1;
+				}
 				mailbox[RTL_AX_TX_PUBLISH_WRITE] = (write + 1) & 15;
 			}
-#else
-			{
-				u32 ring = request[1] & 7, next;
-				if (!ni_packet && !pe_wp_available(memory, ring)) continue;
-				pe_build_tx(mailbox, memory, request, &next);
-				producers[ring] = next; publish |= BIT(ring);
-			}
-#endif
 			if (!ni_packet) {
 				consumer = (consumer + 1) & RTL_AX_TX_REQ_MASK;
-#ifdef PE_UPLINK
 				staged_arm[slot] = 1;
-#endif
 			}
 		}
 	publish_tx:
@@ -1352,7 +1223,6 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 			sync();
 			mailbox[9] = consumer;
 		}
-#ifdef PE_UPLINK
 		{
 			u32 staged = (mailbox[RTL_AX_TX_PUBLISH_WRITE] - mailbox[RTL_AX_TX_PUBLISH_READ]) & 15;
 			if (staged) {
@@ -1362,14 +1232,14 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 					volatile u32 *bar = (void *)mailbox[2];
 					u32 now_tsf = bar[0xc438 / 4];
 					u32 stage_us = mib->tx_stage_us ? mib->tx_stage_us : 120U;
-					u32 ring = local.tx_requests[slot][mailbox[RTL_AX_TX_PUBLISH_READ]][1] & 7;
-					u32 busy = ((bar[txbd_indices[ring] / 4] >> 16) & RTL_AX_TX_MASK) != mailbox[32 + ring];
+					u32 ring = tx_requests[slot][mailbox[RTL_AX_TX_PUBLISH_READ]][1] & 7;
+					u32 busy = ((bar[pe_txbd_index(ring) / 4] >> 16) & RTL_AX_TX_MASK) != mailbox[32 + ring];
 					if (!busy || (u32)(now_tsf - first_stage_tsf[slot]) >= stage_us)
 						do_pub = 1;
 				}
 				if (do_pub) {
 					u32 pt = prof_on ? wfo_hw_ns() : 0;
-					pe_tx_publish(mailbox, 16, local.tx_requests[slot]);
+					pe_tx_publish(mailbox, 16, tx_requests[slot]);
 					if (prof_on)
 						pe_prof_end(&prof->pe1.tx_publish, pt);
 					if (mailbox[RTL_AX_TX_PUBLISH_READ] == mailbox[RTL_AX_TX_PUBLISH_WRITE])
@@ -1377,10 +1247,12 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 				}
 			}
 		}
+		swq_idle[slot] = !ni_selected && mailbox[38] && mailbox[38] == swq0;
 	pe1_account:
 		if (mailbox[70] != rp0 || mailbox[29] != rec0 || consumer != first_consumer ||
 		    mailbox[RTL_AX_TX_PUBLISH_WRITE] != pw0 || mailbox[RTL_AX_TX_PUBLISH_READ] != pr0 ||
 		    mailbox[38] != swq0 || mailbox[28] != sent0 || mailbox[45] != comp0 || mailbox[75] != rpt0) {
+			swq_idle[slot] = 0;
 			if (pe1_hint) {
 				sample_now = wfo_hw_ns();
 				have_now = 1;
@@ -1392,20 +1264,12 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 			}
 			did_work = 1;
 		}
-#else
-		if (publish) {
-			sync();
-#pragma clang loop unroll(disable)
-			for (u32 ring = 0; ring < 6; ring++)
-				if (publish & BIT(ring)) *(volatile u16 *)(mailbox[2] + txbd_indices[ring]) = producers[ring];
-			sync();
-		}
-#endif
 	next_slot:
 		if (did_work) {
 			idle_polls = 0;
-			wfo_telemetry_sample(control, have_now ? sample_now : wfo_hw_ns(),
-					     &win_start, &hb_start, &prev_ns, &win_busy, &fallback_loops);
+			if (slot_prof_on || !(++active_polls & 31U))
+				wfo_telemetry_sample(control, have_now ? sample_now : wfo_hw_ns(),
+						     &win_start, &hb_start, &prev_ns, &win_busy, &fallback_loops);
 		} else if (++idle_polls >= PE_PTP_POLL_DIV) {
 			idle_polls = 0;
 			wfo_telemetry_sample(control, wfo_hw_ns(),

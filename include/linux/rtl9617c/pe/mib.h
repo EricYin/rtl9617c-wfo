@@ -38,11 +38,12 @@ struct rtl_ax_pe_mib {
 	unsigned int tcp_ack_opt;		/* +0x2c: BIT(0)=bypass, BIT(1)=boost [10:8], BIT(2)=IPv6 */
 	unsigned int reserved_tx[4];		/* +0x30..+0x3f */
 	/* RX tuning (+0x40..+0x5f) */
-	unsigned int rx_reorder_timeout_us;	/* +0x40: def 4000 (5G) / 16000 (2.4G) */
+	unsigned int rx_reorder_timeout_us;	/* +0x40: def 16000 */
 	unsigned int rx_reorder_search_limit;	/* +0x44: def 16 */
 	unsigned int rx_physts_interval_us;	/* +0x48: def 8000 */
-	unsigned int rx_epp_gate;		/* +0x4c: def 384 */
-	unsigned int reserved_rx[4];		/* +0x50..+0x5f */
+	unsigned int rx_epp_gate;		/* +0x4c: def 512 */
+	unsigned int rx_reorder_ring;		/* +0x50: 0=off, 1=enabled */
+	unsigned int reserved_rx[3];		/* +0x54..+0x5f */
 	unsigned int reserved[40];		/* +0x60..+0xff (total 256 B) */
 };
 
