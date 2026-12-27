@@ -13,6 +13,7 @@
 #include <linux/regmap.h>
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
+#include <linux/rtl9617c/pe/pelog.h>
 
 #define PE_PROBE_BYTES		SZ_128K
 #define PE_PROBE_TX_BYTES	SZ_512K
@@ -87,5 +88,10 @@ int pe_probe_get_core_stats(unsigned int core, struct pe_probe_core_stats *out);
 int pe_probe_inject_debug(unsigned int core, u32 cmd);
 void pe_probe_uevent(unsigned int core, char *envp[]);
 void pe_probe_set_wdt_ops(const struct pe_probe_wdt_ops *ops);
+int pe_probe_read_pelog(unsigned int core, struct rtl_pe_log_hdr *hdr_out,
+			struct rtl_pe_log_entry *entries_out,
+			unsigned int max_entries, unsigned int *count_out);
+u32 pe_probe_get_pelog_mask(void);
+void pe_probe_set_pelog_mask(u32 mask);
 
 #endif

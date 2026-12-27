@@ -270,11 +270,16 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(
 	u32 target = *(u32 *)(memory + NI_EPP_RETIRE_TARGETS + cos * 4), crossed = 0;
 	/* PE1 owns queue counts; ARM changes EPP geometry only while paused. */
 	u32 queued = mailbox[38], epp = mailbox[25] + (cos << shift);
-	/* Bound queues proportionally to each radio's EQ pool (2496 5G / 1248 2.4G). */
+	/* Bound queues proportionally to each radio's EQ pool (2496 5G / 1248 2.4G),
+	 * with tighter 2.4G SWQ and per-sleeping-STA limits to avoid bufferbloat. */
+	u32 is_2g = mailbox[2] == 0xb2000000U;
 	u32 total_limit = mib->swq_total_limit ? mib->swq_total_limit :
-		(mailbox[2] == 0xb2000000 ? 1024U : NI_PS_TOTAL_LIMIT);
-	u32 tid_limit = mib->swq_tid_limit ? mib->swq_tid_limit : (total_limit >> 1);
+		(is_2g ? 384U : NI_PS_TOTAL_LIMIT);
+	u32 tid_limit = mib->swq_tid_limit ? mib->swq_tid_limit :
+		(is_2g ? 128U : (total_limit >> 1));
 	u32 wmm_thresh = mib->swq_wmm_tid_thresh ? mib->swq_wmm_tid_thresh : (total_limit >> 3);
+	u32 ps_peer_limit = mib->ps_peer_limit ? mib->ps_peer_limit :
+		(is_2g ? 48U : 64U);
 	u32 tid_map = mib->tid_map, force_tid = mib->force_tid, tcp_ack_opt = mib->tcp_ack_opt;
 	sync();
 	/* Bound admission to one publish turn, amortizing the producer
@@ -494,9 +499,10 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(
 		 * batch so higher-priority ACs and other peers stay admitted. */
 		{
 			u32 asleep = *(u32 *)(memory + 0xe800 + macid * 16);
+			u32 peer_queued = *(u32 *)(memory + NI_PEER_QUEUED + macid * 4) + grouped;
 			u32 drop_reason = 0;
 			if (asleep) {
-				if (queued + grouped >= total_limit)
+				if (peer_queued >= ps_peer_limit || queued + grouped >= total_limit)
 					drop_reason = 1;
 			} else {
 				u32 tid_queued = *(u32 *)(memory + NI_TID_QUEUED + queue * 4) + grouped;
@@ -524,6 +530,8 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(
 					(*(u32 *)(memory + RTL_AX_TX_WMM_QUOTA + 4))++;
 				else
 					mailbox[63]++;
+				pe_log_mb(mailbox, RTL_PE_LOG_EV_SWQ_DROP, drop_reason, macid,
+					  tid | (queued << 8), peer_queued);
 				consumer = (consumer + 8) & mask;
 				if (fence && consumer == target) crossed = 1;
 				continue;
@@ -605,6 +613,15 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ps_grant(
 	return before == *version;
 }
 
+/* Strict IEEE 802.11e AC priority order (7, 6, 5, 4, 3, 0, 2, 1), 0 .rodata. */
+static inline u32 ni_ps_pick_tid(u32 eligible)
+{
+	if (eligible & 0xc0U) return (eligible & BIT(7)) ? 7U : 6U;
+	if (eligible & 0x30U) return (eligible & BIT(5)) ? 5U : 4U;
+	if (eligible & 0x09U) return (eligible & BIT(3)) ? 3U : 0U;
+	return (eligible & BIT(2)) ? 2U : 1U;
+}
+
 static void __attribute__((section(".rxq"), noinline, minsize)) ni_ps_scan(volatile u32 *mailbox, u8 *memory)
 {
 	/* A late grant also needs service when the entire NI queue is empty. */
@@ -623,6 +640,7 @@ static void __attribute__((section(".rxq"), noinline, minsize)) ni_ps_scan(volat
 		if ((flags >> 16 & BIT(tid)) &&
 		    *(u32 *)(memory + NI_TID_QUEUED + (macid * 8 + tid) * 4)) return;
 	ps[2] = command;
+	*(u32 *)(pe_cached(memory) + RTL_AX_NI_PS_GRANT_STATE + macid * 8) = 0;
 	if (generation) {
 		volatile u32 *record = (void *)(memory + RTL_AX_NI_PS_CANCEL + macid * 8);
 		record[0] = generation;
@@ -630,6 +648,7 @@ static void __attribute__((section(".rxq"), noinline, minsize)) ni_ps_scan(volat
 		mailbox[65]++;
 		sync();
 		pe_event(mailbox);
+		pe_log_mb(mailbox, RTL_PE_LOG_EV_PS_EOSP, 0, macid, generation, flags);
 	}
 }
 
@@ -650,8 +669,11 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 		if (!retired && !ni_ps_grant(memory, macid, &generation, &grant_flags, &command)) {
 			node = next_peer[macid]; continue;
 		}
-		u32 tid = mailbox[112];
-		/* Rotate the active set into the existing round-robin order. */
+		u32 ps_eligible = (!retired && ps[0] && command != ps[2]) ?
+			(tids & ((grant_flags >> 16) & 0xffU)) : 0;
+		u32 tid = ps_eligible ? ni_ps_pick_tid(ps_eligible) : mailbox[112];
+		/* Rotate the active set so tid is tested first; for an active PS grant
+		 * with eligible TIDs, tid is the highest-priority IEEE 802.11e TID. */
 		for (tids = (tids >> tid | tids << (8 - tid)) & 255; tids;
 		     tids >>= 1, tid = (tid + 1) & 7) {
 			if (!(tids & 1)) continue;
@@ -703,6 +725,10 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 			 */
 			const u32 *peer = (void *)(memory + 0xd000 + macid * 32);
 			u32 peer_flags = peer[4], key = peer[5];
+			/* Belt-and-suspenders: never emit plaintext if encryption is required. */
+			if (!discard && (key & RTL_AX_TX_KEY_REQUIRED) && !(peer_flags & BIT(16)))
+				discard = 1;
+			if (discard && mailbox[47]) continue;
 			if (m2u) {
 				sync();
 				if ((peer_flags >> 24) != macid ||
@@ -739,13 +765,40 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 				u32 caps = *(u32 *)(memory + 0xe200 + macid * 4);
 				if (caps & BIT(17)) request[3] |= BIT(20);
 				if (asleep) {
-					request[4] |= (*(u32 *)(memory + NI_PEER_QUEUED + macid * 4) > 1 || (grant_flags & 2) ? BIT(19) : 0) | (grant_flags & 1 ? BIT(20) : 0);
+					u32 *gstate = (void *)(pe_cached(memory) +
+							       RTL_AX_NI_PS_GRANT_STATE +
+							       macid * 8);
+					u32 rem;
+					if (gstate[0] == command) {
+						rem = gstate[1];
+					} else {
+						rem = (grant_flags >> 8) & 0x3fU;
+						if (!rem) rem = 1U;
+						gstate[0] = command;
+					}
+					u32 avail = (grant_flags >> 16) & 0xffU;
+					u32 more_eligible = (next_buffer != 0) ||
+						(((*active) & avail & ~BIT(tid)) != 0);
+					if (rem) rem--;
+					gstate[1] = rem;
+					u32 is_last = !rem || !more_eligible;
+					request[4] |= (more_eligible || (grant_flags & 2) ? BIT(19) : 0) |
+						((grant_flags & 1) && is_last ? BIT(20) : 0);
 					request[5] &= ~255U;
-					owners[id * 2 + 1] |= BIT(16);
-					*(u32 *)(memory + RTL_AX_NI_GENERATIONS + id * 4) = generation;
-					ps[2] = command; mailbox[39]++;
+					if (is_last) {
+						request[9] |= NI_PS_LAST;
+						owners[id * 2 + 1] |= BIT(16);
+						*(u32 *)(memory + RTL_AX_NI_GENERATIONS + id * 4) = generation;
+						ps[2] = command;
+						gstate[0] = 0;
+						gstate[1] = 0;
+					}
+					mailbox[39]++;
+					pe_log_mb(mailbox, RTL_PE_LOG_EV_PS_GRANT, tid, macid,
+						  generation, (rem << 16) | (is_last << 8) | more_eligible);
 				} else {
 					ps[2] = command;
+					*(u32 *)(pe_cached(memory) + RTL_AX_NI_PS_GRANT_STATE + macid * 8) = 0;
 					u32 next = next_buffer, body = length + 8;
 					u32 size = policy & 65535, max_big = num;
 					u32 selected = length, big = length > 1000;

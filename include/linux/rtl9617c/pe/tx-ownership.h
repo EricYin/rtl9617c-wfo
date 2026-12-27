@@ -3,6 +3,9 @@
 #define RTL_AX_TX_OWNERSHIP_H
 /* Request word5 bit15 is independent of word4 bit23 (STA addressing). */
 #define RTL_AX_TX_AGG_PRELOAD (1U << 15)
+/* Request word5 bit31 marks a peer that requires hardware encryption so PE1
+ * never transmits queued NI frames in plaintext across key deletion/rekey. */
+#define RTL_AX_TX_KEY_REQUIRED (1U << 31)
 /* Request word4 bit31 is above the seven-bit MACID. Pairwise TX leaves
  * the two software PN words free for the thirteenth DMA segment. */
 #define RTL_AX_TX_REQ_SHORT_WD (1U << 31)

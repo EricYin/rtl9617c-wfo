@@ -257,6 +257,7 @@ static DEFINE_MUTEX(pe_lifecycle_lock);
 static DEFINE_MUTEX(pe_engine_lock);
 static DEFINE_SPINLOCK(pe_fault_lock);
 static u32 pe_fault_notify_address;
+static u32 pe_pelog_mask = RTL_PE_LOG_DEFAULT_MASK;
 static u32 pe_last_exc_cause[2];
 static u32 pe_last_exc_epc[2];
 static u32 pe_last_exc_badvaddr[2];
@@ -908,6 +909,14 @@ int pe_probe_start(struct pe_probe *pe)
 		mutex_lock(&pe_engine_lock);
 		pe_engine->fault_reported = false;
 		memset(pe_engine->memory, 0, PE_PROBE_BYTES);
+		put_unaligned_le32(RTL_PE_LOG_MAGIC,
+				   pe_engine->memory + RTL_PE_LOG_OFFSET + 0);
+		put_unaligned_le32(RTL_PE_LOG_MASK,
+				   pe_engine->memory + RTL_PE_LOG_OFFSET + 4);
+		put_unaligned_le32(0,
+				   pe_engine->memory + RTL_PE_LOG_OFFSET + 8);
+		put_unaligned_le32(READ_ONCE(pe_pelog_mask),
+				   pe_engine->memory + RTL_PE_LOG_OFFSET + 12);
 		program = (const u32 *)fw->data;
 		memcpy(pe_engine->memory, fw->data, fw->size);
 		put_unaligned_le32(pe_fault_notify_address,
@@ -1263,5 +1272,82 @@ void *pe_probe_engine_memory(struct pe_probe *pe)
 		return NULL;
 	pe_engine = READ_ONCE(pe_engines[pe->core]);
 	return pe_engine ? pe_engine->memory : NULL;
+}
+
+u32 pe_probe_get_pelog_mask(void)
+{
+	return READ_ONCE(pe_pelog_mask);
+}
+
+void pe_probe_set_pelog_mask(u32 mask)
+{
+	unsigned int core;
+
+	WRITE_ONCE(pe_pelog_mask, mask);
+	mutex_lock(&pe_engine_lock);
+	for (core = 0; core < 2; core++) {
+		struct pe_probe *pe_engine = pe_engines[core];
+
+		if (!pe_engine || !pe_engine->memory)
+			continue;
+		put_unaligned_le32(mask,
+				   pe_engine->memory + RTL_PE_LOG_OFFSET + 12);
+	}
+	dma_wmb();
+	mutex_unlock(&pe_engine_lock);
+}
+
+int pe_probe_read_pelog(unsigned int core, struct rtl_pe_log_hdr *hdr_out,
+			struct rtl_pe_log_entry *entries_out,
+			unsigned int max_entries, unsigned int *count_out)
+{
+	struct pe_probe *pe_engine;
+	const u8 *base, *ring;
+	u32 magic, mask, wr_idx, count, start, i;
+
+	if (core >= 2 || !hdr_out || !count_out)
+		return -EINVAL;
+
+	memset(hdr_out, 0, sizeof(*hdr_out));
+	*count_out = 0;
+
+	mutex_lock(&pe_engine_lock);
+	pe_engine = pe_engines[core];
+	if (!pe_engine || !pe_engine->memory) {
+		mutex_unlock(&pe_engine_lock);
+		return -ENODEV;
+	}
+
+	base = pe_engine->memory + RTL_PE_LOG_OFFSET;
+	dma_rmb();
+	magic = get_unaligned_le32(base + 0);
+	mask = get_unaligned_le32(base + 4);
+	wr_idx = get_unaligned_le32(base + 8);
+	hdr_out->magic = magic;
+	hdr_out->mask = mask;
+	hdr_out->wr_idx = wr_idx;
+	hdr_out->enable_mask = get_unaligned_le32(base + 12);
+	hdr_out->drops = get_unaligned_le32(base + 16);
+
+	if (magic == RTL_PE_LOG_MAGIC && mask == RTL_PE_LOG_MASK &&
+	    entries_out && max_entries) {
+		dma_rmb();
+		ring = pe_engine->memory + RTL_PE_LOG_RING_OFFSET;
+		count = min_t(u32, wr_idx,
+			      min_t(u32, RTL_PE_LOG_ENTRIES, max_entries));
+		start = wr_idx - count;
+		for (i = 0; i < count; i++) {
+			const u8 *slot = ring +
+					 (((start + i) & RTL_PE_LOG_MASK) << 4);
+
+			entries_out[i].ts = get_unaligned_le32(slot + 0);
+			entries_out[i].meta = get_unaligned_le32(slot + 4);
+			entries_out[i].arg0 = get_unaligned_le32(slot + 8);
+			entries_out[i].arg1 = get_unaligned_le32(slot + 12);
+		}
+		*count_out = count;
+	}
+	mutex_unlock(&pe_engine_lock);
+	return 0;
 }
 

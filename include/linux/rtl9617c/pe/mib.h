@@ -28,17 +28,18 @@ struct rtl_ax_pe_mib {
 	/* TX tuning (+0x08..+0x3f) */
 	unsigned int amsdu_timeout_us;		/* +0x08: def 1000 */
 	unsigned int amsdu_short_timeout_us;	/* +0x0c: def 500 */
-	unsigned int swq_total_limit;		/* +0x10: def 2048 (5G) / 1024 (2.4G) */
-	unsigned int swq_tid_limit;		/* +0x14: def total_limit >> 1 */
+	unsigned int swq_total_limit;		/* +0x10: def 2048 (5G) / 384 (2.4G) */
+	unsigned int swq_tid_limit;		/* +0x14: def total_limit >> 1 (5G) / 128 (2.4G) */
 	unsigned int swq_wmm_tid_thresh;	/* +0x18: def total_limit >> 3 */
 	unsigned int tx_stage_us;		/* +0x1c: def 120 */
 	unsigned int tx_stage_frames;		/* +0x20: def 8 */
 	unsigned int tid_map;			/* +0x24: 8x4-bit UP->TID, def 0x66440110 */
 	unsigned int force_tid;			/* +0x28: BIT(31)|tid */
 	unsigned int tcp_ack_opt;		/* +0x2c: BIT(0)=bypass, BIT(1)=boost [10:8], BIT(2)=IPv6 */
-	unsigned int reserved_tx[4];		/* +0x30..+0x3f */
+	unsigned int ps_peer_limit;		/* +0x30: def 64 (5G) / 48 (2.4G) */
+	unsigned int reserved_tx[3];		/* +0x34..+0x3f */
 	/* RX tuning (+0x40..+0x5f) */
-	unsigned int rx_reorder_timeout_us;	/* +0x40: def 16000 */
+	unsigned int rx_reorder_timeout_us;	/* +0x40: def 16000 (5G) / 60000 (2.4G) */
 	unsigned int rx_reorder_search_limit;	/* +0x44: def 16 */
 	unsigned int rx_physts_interval_us;	/* +0x48: def 8000 */
 	unsigned int rx_epp_gate;		/* +0x4c: def 512 */

@@ -29,6 +29,7 @@ struct packed_word { u32 value; } __attribute__((packed));
 #define NI_PREFIX_READY BIT(24)
 #define NI_M2U BIT(25)
 #define NI_TCP_ACK BIT(26)
+#define NI_PS_LAST BIT(27)
 #include "rx-geometry.h"
 #define get_unaligned_le32(p) (((const struct packed_word *)(p))->value)
 #include "physts.h"
@@ -40,6 +41,7 @@ struct packed_word { u32 value; } __attribute__((packed));
 #include "multicast.h"
 #include "mib.h"
 #include "a4-db.h"
+#include "pelog.h"
 #include <linux/rtl9617c-qm-layout.h>
 
 /* Inline arithmetic helpers replace KSEG1 .rodata lookup tables. */
@@ -66,6 +68,42 @@ static inline u32 pe_wp_next(u32 index)
 
 static inline void sync(void) { __asm__ volatile("sync" ::: "memory"); }
 static inline void *uncached(u32 address) { return (void *)(address | 0xa0000000U); }
+static inline u32 wfo_hw_ns(void)
+{
+	return (*(volatile u32 *)PE_PTP_TIMER_VA) & PE_PTP_NS_MASK;
+}
+static inline u32 wfo_delta_ns(u32 now, u32 prev)
+{
+	return (now >= prev) ? (now - prev) : (now + PE_NS_PER_SEC - prev);
+}
+
+/* Bare-metal shared-memory ring log in pe_engine->memory + 0x10000.
+ * Zero overhead when enable_mask bit is clear; zero .rodata; zero divu. */
+static void __attribute__((section(".rxq"), noinline, minsize)) pe_log(
+	volatile u32 *ctrl, u32 meta, u32 a0, u32 a1)
+{
+	if (!ctrl) return;
+	u8 *base = (u8 *)ctrl - MAILBOX_OFFSET;
+	volatile struct rtl_pe_log_hdr *hdr = (void *)(base + RTL_PE_LOG_OFFSET);
+	if (!(hdr->enable_mask & (1U << (meta >> 24)))) return;
+	u32 idx = hdr->wr_idx;
+	volatile struct rtl_pe_log_entry *e =
+		(void *)(base + RTL_PE_LOG_RING_OFFSET + ((idx & RTL_PE_LOG_MASK) << 4));
+	e->ts = wfo_hw_ns();
+	e->meta = meta;
+	e->arg0 = a0;
+	e->arg1 = a1;
+	sync();
+	hdr->wr_idx = idx + 1U;
+}
+
+static void __attribute__((section(".rxq"), noinline, minsize)) pe_log_mb(
+	volatile u32 *mailbox, u32 ev, u32 sub, u32 aux, u32 a0, u32 a1)
+{
+	u32 slot = mailbox[2] == 0xb2000000U ? 1U : 0U;
+	pe_log((volatile u32 *)mailbox[RTL_AX_PE_LOG_CTRL],
+	       RTL_PE_LOG_META(ev, slot, sub, aux), a0, a1);
+}
 /* Only PE-private, cache-line-isolated tables use this alias. */
 static inline u8 *pe_cached(u8 *memory)
 {
@@ -342,6 +380,8 @@ static void __attribute__((noinline)) pe_rpq(volatile u32 *mailbox, u8 *memory)
 						sync(); record[1]++;
 						mailbox[65]++;
 						ps_done_event = 1;
+						pe_log_mb(mailbox, RTL_PE_LOG_EV_PS_EOSP, 1,
+							  report & 127, generation, status);
 					}
 					if (!forwarded) header_copy(out, (const u8 *)buffer, offset);
 					unaligned_word(out + offset + forwarded, (report & ~0x0fff0000U) | id << 16); forwarded += 4;
@@ -624,8 +664,10 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 	u32 dw1 = count << 26, dw4 = 0, dw5 = 0;
 	u32 dw10 = aggregate ? ((aggregation >> 8) & 7) << 18 : 0;
 	if (flags & (BIT(15) | BIT(16))) {
-		dw0 |= 1U << 24; /* Eight-byte CCMP IV inserted by the chip. */
-		dw1 |= 6 | ((aggregation >> 24) & 3) << 4;
+		u32 sec_type = (aggregation >> 26) & 0xfU;
+		if (!sec_type) sec_type = 6U;
+		dw0 |= 1U << 24; /* Eight-byte security IV inserted by the chip. */
+		dw1 |= sec_type | ((aggregation >> 24) & 3) << 4;
 		dw10 |= BIT(8) | ((aggregation >> 16) & 127);
 		if (flags & BIT(16)) dw0 |= BIT(6);
 		else {
@@ -764,16 +806,6 @@ static void __attribute__((section(".rxq"), noinline, minsize)) pe_tx_publish(vo
 	}
 	sync();
 	mailbox[RTL_AX_TX_PUBLISH_READ] = read;
-}
-
-static inline u32 wfo_hw_ns(void)
-{
-	return (*(volatile u32 *)PE_PTP_TIMER_VA) & PE_PTP_NS_MASK;
-}
-
-static inline u32 wfo_delta_ns(u32 now, u32 prev)
-{
-	return (now >= prev) ? (now - prev) : (now + PE_NS_PER_SEC - prev);
 }
 
 static void __attribute__((section(".rxq"), noinline)) pe_prof_record(
@@ -982,6 +1014,8 @@ static void __attribute__((section(".rxq"), noinline, minsize)) wfo_telemetry_sa
 
 	if (debug_cmd) {
 		if (debug_cmd == PE_DEBUG_CMD_PARK) {
+			pe_log(control, RTL_PE_LOG_META(RTL_PE_LOG_EV_PARK, PE_TX_CORE, 0, 0),
+			       control[PE_CTRL_HEARTBEAT], control[PE_CTRL_UPTIME_MS]);
 			pe_cache_flush();
 			control[PE_CTRL_DEBUG_CMD] = PE_DEBUG_ACK_PARKED;
 			sync();
@@ -1063,6 +1097,20 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 	sync();
 
 	control[0] = 0x50455744;
+	{
+		volatile struct rtl_pe_log_hdr *plog =
+			(void *)((u8 *)control - MAILBOX_OFFSET + RTL_PE_LOG_OFFSET);
+		if (plog->magic != RTL_PE_LOG_MAGIC) {
+			plog->mask = RTL_PE_LOG_MASK;
+			plog->wr_idx = 0;
+			plog->enable_mask = RTL_PE_LOG_DEFAULT_MASK;
+			plog->drops = 0;
+			sync();
+			plog->magic = RTL_PE_LOG_MAGIC;
+		}
+		pe_log(control, RTL_PE_LOG_META(RTL_PE_LOG_EV_BOOT, PE_TX_CORE, 0, 0),
+		       control[48], control[60]);
+	}
 	u32 win_start = wfo_hw_ns(), hb_start = win_start, prev_ns = win_start, win_busy = 0;
 	u32 idle_polls = 0, active_polls = 0, fallback_loops = 0;
 	for (;;) {
@@ -1092,6 +1140,7 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 			if (PE_TX_CORE)
 				mailbox[RTL_AX_MC_VERSION] = RTL_AX_MC_ABI;
 			mailbox[RTL_AX_A4_VERSION] = RTL_AX_A4_ABI;
+			mailbox[RTL_AX_PE_LOG_CTRL] = (u32)control;
 			((volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB))->version = RTL_AX_PE_MIB_ABI;
 			sync(); mailbox[0] = 0x50455744;
 		}
@@ -1208,7 +1257,7 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 				if (ni_packet) {
 					if (write == mailbox[RTL_AX_TX_PUBLISH_READ])
 						first_stage_tsf[slot] = *(volatile u32 *)(mailbox[2] + 0xc438);
-					if (request[9] & (NI_TCP_ACK | NI_M2U))
+					if (request[9] & (NI_TCP_ACK | NI_M2U | NI_PS_LAST))
 						staged_arm[slot] = 1;
 				}
 				mailbox[RTL_AX_TX_PUBLISH_WRITE] = (write + 1) & 15;

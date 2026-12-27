@@ -45,7 +45,11 @@
 #define RTL_AX_TX_WD_NEXT 204
 #define RTL_AX_NI_PS_CANCEL 0x19a00
 #define RTL_AX_NI_PS_VERSION 0x19e00
+/* PE1-private cached per-MACID active U-APSD grant state (cmd, rem). */
+#define RTL_AX_NI_PS_GRANT_STATE 0x1b000
 #define RTL_AX_NI_PS_DONE 0x1ba00
+/* Per-radio mailbox word storing the engine control mailbox KSEG1 pointer. */
+#define RTL_AX_PE_LOG_CTRL 231U
 /* PE1 publishes per-peer/TID TX activity; ARM owns its observation cursors. */
 #define RTL_AX_NI_TX_ACTIVITY 0x1c000
 #define RTL_AX_NI_TX_NOTIFY_TIME 0x1d000
