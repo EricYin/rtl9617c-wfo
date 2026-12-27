@@ -45,7 +45,7 @@
 #define RTL_AX_TX_WD_NEXT 204
 #define RTL_AX_NI_PS_CANCEL 0x19a00
 #define RTL_AX_NI_PS_VERSION 0x19e00
-/* PE1-private cached per-MACID active U-APSD grant state (cmd, rem). */
+/* Uncached per-MACID active U-APSD grant state (cmd, rem). */
 #define RTL_AX_NI_PS_GRANT_STATE 0x1b000
 #define RTL_AX_NI_PS_DONE 0x1ba00
 /* Per-radio mailbox word storing the engine control mailbox KSEG1 pointer. */

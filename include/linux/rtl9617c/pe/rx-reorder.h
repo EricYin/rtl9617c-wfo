@@ -48,7 +48,8 @@ struct rtl_ax_rx_reorder_hdr {
 	unsigned int active_mask;
 	unsigned int held_mask;
 	unsigned int rr_evict;
-	unsigned int reserved[2];
+	unsigned int drain_pending;
+	unsigned int reserved;
 };
 
 struct rtl_ax_rx_reorder_stream {

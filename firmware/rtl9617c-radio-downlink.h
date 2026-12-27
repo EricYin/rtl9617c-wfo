@@ -640,7 +640,7 @@ static void __attribute__((section(".rxq"), noinline, minsize)) ni_ps_scan(volat
 		if ((flags >> 16 & BIT(tid)) &&
 		    *(u32 *)(memory + NI_TID_QUEUED + (macid * 8 + tid) * 4)) return;
 	ps[2] = command;
-	*(u32 *)(pe_cached(memory) + RTL_AX_NI_PS_GRANT_STATE + macid * 8) = 0;
+	*(volatile u32 *)(memory + RTL_AX_NI_PS_GRANT_STATE + macid * 8) = 0;
 	if (generation) {
 		volatile u32 *record = (void *)(memory + RTL_AX_NI_PS_CANCEL + macid * 8);
 		record[0] = generation;
@@ -748,6 +748,7 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 			if (discard) {
 				owners[id * 2 + 1] |= BIT(31);
 				mailbox[47] = id + 1; mailbox[63]++;
+				*(volatile u32 *)(memory + RTL_AX_NI_PS_GRANT_STATE + macid * 8) = 0;
 			} else {
 				u32 metadata = waiting[1], length = metadata & 65535;
 				/* Owner and channel are selected locally. Copy only live template
@@ -765,7 +766,7 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 				u32 caps = *(u32 *)(memory + 0xe200 + macid * 4);
 				if (caps & BIT(17)) request[3] |= BIT(20);
 				if (asleep) {
-					u32 *gstate = (void *)(pe_cached(memory) +
+					volatile u32 *gstate = (void *)(memory +
 							       RTL_AX_NI_PS_GRANT_STATE +
 							       macid * 8);
 					u32 rem;
@@ -797,8 +798,10 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 					pe_log_mb(mailbox, RTL_PE_LOG_EV_PS_GRANT, tid, macid,
 						  generation, (rem << 16) | (is_last << 8) | more_eligible);
 				} else {
-					ps[2] = command;
-					*(u32 *)(pe_cached(memory) + RTL_AX_NI_PS_GRANT_STATE + macid * 8) = 0;
+					if (ps[2] != command) {
+						ps[2] = command;
+						*(volatile u32 *)(memory + RTL_AX_NI_PS_GRANT_STATE + macid * 8) = 0;
+					}
 					u32 next = next_buffer, body = length + 8;
 					u32 size = policy & 65535, max_big = num;
 					u32 selected = length, big = length > 1000;

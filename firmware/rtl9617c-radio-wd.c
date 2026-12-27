@@ -78,17 +78,15 @@ static inline u32 wfo_delta_ns(u32 now, u32 prev)
 }
 
 /* Bare-metal shared-memory ring log in pe_engine->memory + 0x10000.
- * Zero overhead when enable_mask bit is clear; zero .rodata; zero divu. */
-static void __attribute__((section(".rxq"), noinline, minsize)) pe_log(
-	volatile u32 *ctrl, u32 meta, u32 a0, u32 a1)
+ * Fast inline enable_mask check avoids calls/arg evaluation when disabled;
+ * zero .rodata; zero divu. */
+static void __attribute__((noinline, minsize)) pe_log_emit(
+	volatile struct rtl_pe_log_hdr *hdr, u32 meta, u32 a0, u32 a1)
 {
-	if (!ctrl) return;
-	u8 *base = (u8 *)ctrl - MAILBOX_OFFSET;
-	volatile struct rtl_pe_log_hdr *hdr = (void *)(base + RTL_PE_LOG_OFFSET);
-	if (!(hdr->enable_mask & (1U << (meta >> 24)))) return;
 	u32 idx = hdr->wr_idx;
 	volatile struct rtl_pe_log_entry *e =
-		(void *)(base + RTL_PE_LOG_RING_OFFSET + ((idx & RTL_PE_LOG_MASK) << 4));
+		(void *)((u8 *)hdr + (RTL_PE_LOG_RING_OFFSET - RTL_PE_LOG_OFFSET) +
+			 ((idx & RTL_PE_LOG_MASK) << 4));
 	e->ts = wfo_hw_ns();
 	e->meta = meta;
 	e->arg0 = a0;
@@ -97,13 +95,31 @@ static void __attribute__((section(".rxq"), noinline, minsize)) pe_log(
 	hdr->wr_idx = idx + 1U;
 }
 
-static void __attribute__((section(".rxq"), noinline, minsize)) pe_log_mb(
-	volatile u32 *mailbox, u32 ev, u32 sub, u32 aux, u32 a0, u32 a1)
+static void __attribute__((noinline, minsize)) pe_log_mb_emit(
+	volatile u32 *mailbox, u32 meta, u32 a0, u32 a1)
 {
-	u32 slot = mailbox[2] == 0xb2000000U ? 1U : 0U;
-	pe_log((volatile u32 *)mailbox[RTL_AX_PE_LOG_CTRL],
-	       RTL_PE_LOG_META(ev, slot, sub, aux), a0, a1);
+	if (mailbox[2] == 0xb2000000U)
+		meta |= 1U << 20;
+	pe_log_emit((volatile struct rtl_pe_log_hdr *)mailbox[RTL_AX_PE_LOG_CTRL],
+		    meta, a0, a1);
 }
+
+static inline __attribute__((always_inline)) void pe_log(
+	volatile u32 *ctrl, u32 meta, u32 a0, u32 a1)
+{
+	volatile struct rtl_pe_log_hdr *hdr =
+		(void *)((u8 *)ctrl - MAILBOX_OFFSET + RTL_PE_LOG_OFFSET);
+	if (__builtin_expect(hdr->enable_mask & (1U << (meta >> 24)), 0))
+		pe_log_emit(hdr, meta, a0, a1);
+}
+
+#define pe_log_mb(mb, ev, sub, aux, a0, a1) do { \
+	volatile struct rtl_pe_log_hdr *__pelog_h = \
+		(volatile struct rtl_pe_log_hdr *)(mb)[RTL_AX_PE_LOG_CTRL]; \
+	if (__builtin_expect(__pelog_h->enable_mask & (1U << (ev)), 0)) \
+		pe_log_mb_emit((mb), RTL_PE_LOG_META((ev), 0, (sub), (aux)), \
+			       (a0), (a1)); \
+} while (0)
 /* Only PE-private, cache-line-isolated tables use this alias. */
 static inline u8 *pe_cached(u8 *memory)
 {
@@ -1140,7 +1156,8 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 			if (PE_TX_CORE)
 				mailbox[RTL_AX_MC_VERSION] = RTL_AX_MC_ABI;
 			mailbox[RTL_AX_A4_VERSION] = RTL_AX_A4_ABI;
-			mailbox[RTL_AX_PE_LOG_CTRL] = (u32)control;
+			mailbox[RTL_AX_PE_LOG_CTRL] =
+				(u32)((u8 *)control - MAILBOX_OFFSET + RTL_PE_LOG_OFFSET);
 			((volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB))->version = RTL_AX_PE_MIB_ABI;
 			sync(); mailbox[0] = 0x50455744;
 		}

@@ -172,7 +172,8 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_frame(
 	u8 *states = uncached(mailbox[106]);
 	u32 macid = 128;
 	/* Original RX WD5: MACID[23:16], address-CAM-valid[28]. */
-	if (wd & BIT(31) && *(u32 *)(buffer + 24) & BIT(28)) macid = buffer[26];
+	u32 wd5 = (wd & BIT(31)) ? *(u32 *)(buffer + 24) : 0;
+	if (wd5 & BIT(28)) macid = (wd5 >> 16) & 255U;
 	else for (u32 id = 1; id < 128; id++) {
 		if (!(*(u32 *)(states + RX_PEER_CONFIG + id * 4) & BIT(31))) continue;
 		u8 *address = memory + 0xe400 + id * 8;
@@ -188,8 +189,10 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_frame(
 	if ((fc & 0x0300) != expected_ds) return 0;
 	u8 *peer = memory + 0xe400 + macid * 8;
 	const u32 *ap = (const u32 *)(memory + RTL_AX_TX_PEER_BSSID + macid * 8);
-	if (!(ap[0] | (ap[1] & 65535)) ||
-	    !rx_address_equal(data + 4, ap) ||
+	u32 ap0 = ap[0], ap1 = ap[1];
+	if (!(ap0 | (ap1 & 65535)) ||
+	    ((const struct packed_word *)(data + 4))->value != ap0 ||
+	    ((((const struct packed_word *)(data + 8))->value ^ ap1) & 0xffff) ||
 	    !rx_address_equal(data + 10, (const u32 *)peer)) return 0;
 	u32 qos_off = a4 ? 30 : 24;
 	u32 header = (fc & 0x80 ? qos_off + 2 : qos_off) + ((fc & 0x8000) ? 4 : 0);
@@ -286,7 +289,23 @@ struct rx_uplink_batch {
 	u32 config, next, pn_low, pn_high, rx_wd1;
 	u32 mpdus, msdus, rx_bytes, ni_bytes;
 	u32 epp_peak;
+	u32 drain_budget;
+	u32 now_tsf;
+	u32 fe_on;
+	u32 uplink_on;
+	u32 reorder_ring;
+	u32 epp_gate;
 };
+
+static inline u32 rx_batch_tsf(volatile u32 *mailbox, struct rx_uplink_batch *batch)
+{
+	u32 t = batch->now_tsf;
+	if (!t) {
+		t = *(volatile u32 *)(mailbox[2] + 0xc438) | 1U;
+		batch->now_tsf = t;
+	}
+	return t;
+}
 
 struct rx_ni_plan {
 	u32 addresses[3];
@@ -441,8 +460,7 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink_emit(
 			return RX_NI_BUSY;
 		}
 	}
-	u32 epp_gate = ((const volatile struct rtl_ax_pe_mib *)(rx_mem + RTL_AX_PE_MIB))->rx_epp_gate;
-	if (!epp_gate) epp_gate = RTL_QM_EPP_GATE;
+	u32 epp_gate = batch->epp_gate;
 	u32 inflight = (write - read) & RTL_AX_NI_TX_MASK;
 	if (batch->epp_peak == ~0U)
 		batch->epp_peak = rx_cpu_epp_peak(ni);
@@ -535,6 +553,7 @@ static void __attribute__((noinline, minsize)) rx_reorder_discard_stream(
 			hdr->held_total - s->held_count : 0;
 		s->held_count = 0;
 		hdr->held_mask &= ~BIT(sidx);
+		if (!hdr->held_mask) hdr->drain_pending = 0;
 		volatile struct rtl_ax_rx_reorder_stats *st = rx_reorder_stats(memory);
 		st->held = hdr->held_total;
 		st->drop += dropped;
@@ -655,7 +674,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_reorder_delive
 	u32 idx = sn & RTL_AX_RX_REORDER_SLOT_MASK;
 	u32 v = s->slots[idx];
 	if (!v) return 0;
-	if (!mailbox[88] || !mailbox[93] || !rx_fe_enabled())
+	if (!batch->uplink_on)
 		return 3;
 	u32 macid = (s->key >> 4) & 127U, tid = s->key & 15U;
 	u8 *states = uncached(mailbox[106]);
@@ -749,9 +768,15 @@ static u32 __attribute__((noinline, minsize)) rx_reorder_drain_contiguous(
 	volatile u32 *mailbox, u8 *memory, const u32 *addresses,
 	u32 sidx, struct rx_uplink_batch *batch, u32 *submitted)
 {
+	struct rtl_ax_rx_reorder_hdr *hdr = rx_reorder_hdr(memory);
 	struct rtl_ax_rx_reorder_stream *s = &rx_reorder_streams(memory)[sidx];
 	u32 orig_expected = s->expected, dropped_any = 0, rc = 0;
 	while (s->held_count && s->slots[s->expected & RTL_AX_RX_REORDER_SLOT_MASK]) {
+		if (!batch->drain_budget) {
+			rc = 2U;
+			break;
+		}
+		batch->drain_budget--;
 		rc = rx_reorder_deliver_slot(mailbox, memory, addresses,
 					     sidx, s->expected, batch, submitted);
 		if (rc == 2U) break;
@@ -762,8 +787,10 @@ static u32 __attribute__((noinline, minsize)) rx_reorder_drain_contiguous(
 		if (rc == 1U) dropped_any = 1;
 		s->expected = (s->expected + 1U) & 4095U;
 	}
+	if (s->held_count && s->slots[s->expected & RTL_AX_RX_REORDER_SLOT_MASK])
+		hdr->drain_pending = 1U;
 	if (s->expected != orig_expected) {
-		u32 now_tsf = *(volatile u32 *)(mailbox[2] + 0xc438);
+		u32 now_tsf = rx_batch_tsf(mailbox, batch);
 		s->wait_tsf = now_tsf;
 		s->last_tsf = now_tsf;
 		if (dropped_any) {
@@ -804,6 +831,11 @@ static u32 __attribute__((noinline, minsize)) rx_reorder_advance_to(
 			break;
 		}
 		if (s->slots[s->expected & RTL_AX_RX_REORDER_SLOT_MASK]) {
+			if (!batch->drain_budget) {
+				rc = 2U;
+				break;
+			}
+			batch->drain_budget--;
 			rc = rx_reorder_deliver_slot(mailbox, memory, addresses,
 						     sidx, s->expected, batch, submitted);
 			if (rc == 2U) break;
@@ -816,7 +848,7 @@ static u32 __attribute__((noinline, minsize)) rx_reorder_advance_to(
 		steps++;
 	}
 	if (s->expected != orig_expected) {
-		u32 now_tsf = *(volatile u32 *)(mailbox[2] + 0xc438);
+		u32 now_tsf = rx_batch_tsf(mailbox, batch);
 		s->wait_tsf = now_tsf;
 		s->last_tsf = now_tsf;
 		rx_uplink_publish_expected(mailbox, memory, state, config_slot,
@@ -902,7 +934,7 @@ static u32 __attribute__((noinline, minsize)) rx_reorder_skip_gap(
 	}
 	u32 old_exp = s->expected;
 	s->expected = (old_exp + next_off) & 4095U;
-	s->wait_tsf = *(volatile u32 *)(mailbox[2] + 0xc438);
+	s->wait_tsf = rx_batch_tsf(mailbox, batch);
 	if (count_timeout) {
 		rx_reorder_stats(memory)->timeout++;
 		pe_log_mb(mailbox, RTL_PE_LOG_EV_REORDER_TMO, tid, macid, old_exp, s->expected);
@@ -918,7 +950,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_reorder_park(
 	u32 macid, u32 tid, u32 config, u32 expected, u32 sequence, u32 id,
 	struct rx_uplink_batch *batch, u32 *submitted)
 {
-	u32 now_tsf = *(volatile u32 *)(mailbox[2] + 0xc438);
+	u32 now_tsf = rx_batch_tsf(mailbox, batch);
 	u32 key = rx_reorder_key(macid, tid);
 	u32 sidx = rx_reorder_get_or_alloc(memory, key, config, expected, now_tsf);
 	if (sidx >= RTL_AX_RX_REORDER_STREAMS)
@@ -1040,7 +1072,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_handle_bar(
 	if (!(ba & BIT(31)) || !state[7]) return 0;
 	u32 expected = ba & 4095U;
 	u32 diff = (ssn - expected) & 4095U;
-	u32 now_tsf = *(volatile u32 *)(mailbox[2] + 0xc438);
+	u32 now_tsf = rx_batch_tsf(mailbox, batch);
 	struct rtl_ax_rx_reorder_stream *streams = rx_reorder_streams(memory);
 	u32 sidx = rx_reorder_find(streams, rx_reorder_key(macid, tid));
 	if (sidx < RTL_AX_RX_REORDER_STREAMS)
@@ -1070,23 +1102,24 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_handle_bar(
 	return RX_ARM_DONE;
 }
 
-static void __attribute__((section(".rxq"), noinline, minsize)) rx_reorder_poll(
+static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_reorder_poll(
 	volatile u32 *mailbox, u8 *memory, const u32 *addresses,
-	struct rx_uplink_batch *batch, u32 *submitted)
+	struct rx_uplink_batch *batch, u32 *submitted, u32 allow_timeout)
 {
 	struct rtl_ax_rx_reorder_hdr *hdr = rx_reorder_hdr(memory);
 	u32 mask = hdr->held_mask;
-	if (!mask) return;
+	if (!mask) return 0;
 	const volatile struct rtl_ax_pe_mib *mib =
 		(const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB);
-	u32 can_run = mailbox[88] && mailbox[93] && rx_fe_enabled() && mib->rx_reorder_ring;
+	u32 can_run = batch->uplink_on && batch->reorder_ring;
 	if (!can_run) {
 #pragma clang loop unroll(disable)
 		for (u32 i = 0; mask; i++, mask >>= 1) {
 			if (mask & 1U)
 				rx_reorder_discard_stream(mailbox, memory, addresses, i, 1);
 		}
-		return;
+		hdr->drain_pending = 0;
+		return 0;
 	}
 	u32 barrier = mailbox[RTL_AX_RX_ARM_BARRIER];
 	if (barrier && mailbox[94] == mailbox[95]) {
@@ -1096,9 +1129,11 @@ static void __attribute__((section(".rxq"), noinline, minsize)) rx_reorder_poll(
 	u8 *states = uncached(mailbox[106]);
 	u8 *tx_mem = uncached(mailbox[187]);
 	struct rtl_ax_rx_reorder_stream *streams = rx_reorder_streams(memory);
-	u32 timeout_us = mib->rx_reorder_timeout_us ? mib->rx_reorder_timeout_us :
-		(mailbox[2] == 0xb2000000U ? 60000U : 16000U);
-	u32 now_tsf = *(volatile u32 *)(mailbox[2] + 0xc438);
+	u32 timeout_us = allow_timeout ?
+		(mib->rx_reorder_timeout_us ? mib->rx_reorder_timeout_us :
+		 (mailbox[2] == 0xb2000000U ? 60000U : 16000U)) : 0;
+	u32 now_tsf = rx_batch_tsf(mailbox, batch);
+	u32 busy = 0;
 #pragma clang loop unroll(disable)
 	for (u32 i = 0; mask; i++, mask >>= 1) {
 		if (!(mask & 1U)) continue;
@@ -1107,7 +1142,11 @@ static void __attribute__((section(".rxq"), noinline, minsize)) rx_reorder_poll(
 			rx_reorder_discard_stream(mailbox, memory, addresses, i, 1);
 			continue;
 		}
-		if (barrier) continue;
+		if (barrier) {
+			if (s->slots[s->expected & RTL_AX_RX_REORDER_SLOT_MASK])
+				hdr->drain_pending = 1U;
+			continue;
+		}
 		u32 macid = (s->key >> 4) & 127U, tid = s->key & 15U;
 		volatile u32 *state = (void *)(states + (macid * 16 + tid) * 32);
 		u32 pending = batch->state == state;
@@ -1119,12 +1158,20 @@ static void __attribute__((section(".rxq"), noinline, minsize)) rx_reorder_poll(
 		rx_reorder_sync_stream(mailbox, memory, addresses, i, ba & 4095U, s->config, now_tsf);
 		if (!s->held_count) continue;
 		if (s->slots[s->expected & RTL_AX_RX_REORDER_SLOT_MASK]) {
-			rx_reorder_drain_contiguous(mailbox, memory, addresses, i, batch, submitted);
+			if (rx_reorder_drain_contiguous(mailbox, memory, addresses, i, batch, submitted) == 2U) {
+				busy = 2U;
+				break;
+			}
 			continue;
 		}
-		if ((u32)(now_tsf - s->wait_tsf) >= timeout_us)
-			rx_reorder_skip_gap(mailbox, memory, addresses, i, batch, submitted, 1);
+		if (allow_timeout && (u32)(now_tsf - s->wait_tsf) >= timeout_us) {
+			if (rx_reorder_skip_gap(mailbox, memory, addresses, i, batch, submitted, 1) == 2U) {
+				busy = 2U;
+				break;
+			}
+		}
 	}
+	return busy;
 }
 
 static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_reorder_flush_for_frame(
@@ -1164,9 +1211,9 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 	u32 *no_ba, u32 *keep_held, u32 no_ba_only, struct rx_uplink_batch *batch,
 	const u32 *addresses, u32 *submitted)
 {
-	if (!mailbox[88] || !mailbox[93] || !rx_fe_enabled()) return 0;
+	if (!batch->uplink_on) return 0;
 	u8 *rx_mem = (u8 *)mailbox - MAILBOX_OFFSET;
-	u32 reorder_ring = ((const volatile struct rtl_ax_pe_mib *)(rx_mem + RTL_AX_PE_MIB))->rx_reorder_ring;
+	u32 reorder_ring = batch->reorder_ring;
 	u32 prefix[12];
 	u8 *wire; u32 length = 0, macid;
 	u32 header = rx_frame(mailbox, buffer, &wire, &length, &macid, prefix);
@@ -1261,7 +1308,7 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 			 * deliver held slots < sequence first so ARM gets sequence in-order. */
 			u32 sidx = rx_reorder_find(streams, skey);
 			if (sidx < RTL_AX_RX_REORDER_STREAMS && streams[sidx].held_count) {
-				u32 now_tsf = *(volatile u32 *)(mailbox[2] + 0xc438);
+				u32 now_tsf = rx_batch_tsf(mailbox, batch);
 				rx_reorder_sync_stream(mailbox, rx_mem, addresses, sidx,
 						       expected, config, now_tsf);
 				if (diff < win) {
@@ -1297,7 +1344,7 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_uplink(
 			u32 sidx = rx_reorder_find(streams, skey);
 			if (sidx < RTL_AX_RX_REORDER_STREAMS && streams[sidx].held_count &&
 			    diff < 512U && !replay) {
-				u32 now_tsf = *(volatile u32 *)(mailbox[2] + 0xc438);
+				u32 now_tsf = rx_batch_tsf(mailbox, batch);
 				rx_reorder_sync_stream(mailbox, rx_mem, addresses, sidx,
 						       expected, config, now_tsf);
 				u32 new_exp = (sequence - win + 1U) & 4095U;
@@ -1373,7 +1420,7 @@ emit_in_order:
 			u32 sidx = rx_reorder_find(streams, rx_reorder_key(macid, tid));
 			if (sidx < RTL_AX_RX_REORDER_STREAMS && streams[sidx].held_count) {
 				u32 next_exp = (sequence + 1U) & 4095U;
-				u32 now_tsf = *(volatile u32 *)(mailbox[2] + 0xc438);
+				u32 now_tsf = rx_batch_tsf(mailbox, batch);
 				rx_reorder_sync_stream(mailbox, rx_mem, addresses, sidx,
 						       next_exp, *config_slot, now_tsf);
 				rx_reorder_drain_contiguous(mailbox, rx_mem, addresses,
@@ -1448,9 +1495,14 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_needs_arm_barr
 	if (type) return !(BIT(type) & (BIT(1) | BIT(8) | BIT(10)));
 	u32 crypto = *(u32 *)(buffer + 16);
 	if (crypto & BIT(9)) return 0;
+	u32 info = *(u32 *)buffer;
+	u32 written = info & 0x3fff;
 	u32 offset = 4 + (wd & BIT(31) ? 32 : 16) + ((wd >> 14) & 3) * 2 +
 		((wd >> 28) & 7) * 16 + (wd & BIT(23) ? 4 : 0);
 	u32 len = wd & 0x3fff;
+	if ((info & 0xc000) != 0xc000 || written > 12288 ||
+	    offset + len > written || len < 2)
+		return 1;
 	/* Foreign unicast frames (A1_MATCH=0) cannot update our STA state. */
 	if (len >= 10 && !(crypto & BIT(0)) && !(buffer[offset + 4] & 1))
 		return 0;
@@ -1465,9 +1517,10 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_needs_arm_barr
 	    (wd & BIT(31)) && (*(u32 *)(buffer + 24) & BIT(28))) {
 		u32 mid = buffer[26];
 		u32 states_dma = mailbox[106];
-		if (mid < 128U && states_dma &&
+		u32 tx_dma = mailbox[187];
+		if (mid && mid < 128U && states_dma && tx_dma &&
 		    !(*(volatile u32 *)(uncached(states_dma) + RX_PEER_CONFIG + mid * 4) & BIT(31)) &&
-		    !*(volatile u32 *)(uncached(mailbox[187]) + 0xe800 + mid * 16))
+		    !*(volatile u32 *)(uncached(tx_dma) + 0xe800 + mid * 16))
 			return 0;
 	}
 	/* Stock control dispatch handles BAR/PS-Poll separately. These four
@@ -1674,7 +1727,8 @@ static void __attribute__((section(".rxq"), noinline)) pe_rxq_batch(volatile u32
  * Reports paired with an ARM-delivered management frame always pass through so
  * rtw89 populates scan/mgmt RSSI without touching per-MACID 8 ms clocks. */
 static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_physts_skip(
-	volatile u32 *mailbox, u8 *memory, const u8 *buffer, u32 wd)
+	volatile u32 *mailbox, u8 *memory, const u8 *buffer, u32 wd,
+	struct rx_uplink_batch *batch)
 {
 	u32 band = (wd >> 22) & 1;
 
@@ -1689,7 +1743,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_physts_skip(
 		return 1;
 	u32 macid = (buffer[offset] & 15) && (buffer[offset + 8] & 1) &&
 		buffer[offset + 9] < 128 ? buffer[offset + 9] : 0;
-	u32 now = *(volatile u32 *)(mailbox[2] + 0xc438) | 1;
+	u32 now = rx_batch_tsf(mailbox, batch);
 	u32 phy_offset = 0, user = 0;
 	int ra = rtl_ax_ppdu_ra_layout(buffer + offset, bytes,
 		*(u32 *)(buffer + 8) & 15,
@@ -1749,7 +1803,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 			mailbox[RTL_AX_RX_ARM_BARRIER] = 0;
 			barrier = 0;
 		} else {
-			if (rx_fe_enabled()) {
+			if (batch->fe_on) {
 				if (barrier == 1U || ((mailbox[94] - mailbox[95]) & 255) >= 32U)
 					return 0;
 				no_ba_batch = 1;
@@ -1762,8 +1816,6 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	}
 	u32 read = mailbox[RTL_AX_RX_WORK_PROCESS];
 	if (read == mailbox[RTL_AX_RX_WORK_WRITE]) return 0;
-	/* Capture publishes the payload ID before the write cursor. */
-	sync();
 	/* Lookahead may forward a frame or finish discarding an old retry. */
 	u32 completed = *(u32 *)(memory + RX_STATUS + read * 4);
 	if ((completed & RX_NI_PENDING) || completed == RX_ARM_DONE ||
@@ -1776,9 +1828,10 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	u8 *buffer = uncached(buffer_dma);
 	u32 wd = *(u32 *)(buffer + 4), type = (wd >> 24) & 15;
 	u32 drop_fast = ((item & RTL_AX_RX_WORK_OLD) && type == 8) ||
-		(!type && rx_can_drop(buffer, wd));
+		(!type && ((*(u32 *)(buffer + 16) & (BIT(0) | BIT(9))) != BIT(0)) &&
+		 rx_can_drop(buffer, wd));
 	u32 physts_skip = !drop_fast && type == 1 && !software_only && mailbox[88] && mailbox[93] ?
-		rx_physts_skip(mailbox, memory, buffer, wd) : 0;
+		rx_physts_skip(mailbox, memory, buffer, wd, batch) : 0;
 	u32 reorder = 0, no_ba = 0, keep_held = 0;
 	u32 owner = (drop_fast || physts_skip) ? RX_ARM_DONE :
 		(software_only || type) ? 0 :
@@ -1831,7 +1884,6 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	/* The next capture turn may recycle payloads behind this cursor. */
 advance:
 	*(u32 *)(pe_cached(memory) + RTL_AX_RX_REORDER_SEARCH) = 0;
-	sync();
 	mailbox[RTL_AX_RX_WORK_PROCESS] = (read + 1) & 255;
 	return 1;
 }
@@ -1839,17 +1891,32 @@ advance:
 static void __attribute__((section(".rxq"), noinline)) pe_rx_work_batch(volatile u32 *mailbox, const u32 *addresses)
 {
 	u8 *memory = (u8 *)mailbox - MAILBOX_OFFSET;
+	struct rtl_ax_rx_reorder_hdr *hdr = rx_reorder_hdr(memory);
 	u32 has_work = mailbox[RTL_AX_RX_WORK_PROCESS] != mailbox[RTL_AX_RX_WORK_WRITE];
-	u32 has_held = rx_reorder_hdr(memory)->held_mask;
+	u32 has_held = hdr->held_mask;
 	if (!has_work && !has_held) return;
+	const volatile struct rtl_ax_pe_mib *mib =
+		(const volatile struct rtl_ax_pe_mib *)(memory + RTL_AX_PE_MIB);
 	struct rx_uplink_batch batch;
 	batch.state = 0;
 	batch.epp_peak = ~0U;
+	batch.drain_budget = RX_MPDU_BATCH;
+	batch.now_tsf = 0;
+	batch.fe_on = rx_fe_enabled();
+	batch.uplink_on = mailbox[88] && mailbox[93] && batch.fe_on;
+	batch.reorder_ring = mib->rx_reorder_ring;
+	batch.epp_gate = mib->rx_epp_gate ? mib->rx_epp_gate : RTL_QM_EPP_GATE;
 	u32 submitted = mailbox[90];
-	if (has_work) {
+	u32 pre_busy = 0;
+	if (has_held && hdr->drain_pending) {
+		hdr->drain_pending = 0;
+		pre_busy = rx_reorder_poll(mailbox, memory, addresses, &batch, &submitted, 0);
+	}
+	if (has_work && !pre_busy) {
 #pragma clang loop unroll(disable)
-		for (u32 budget = 0; budget < RX_MPDU_BATCH; budget++) {
+		while (batch.drain_budget) {
 			if (!pe_rx_work(mailbox, &batch, addresses, &submitted)) break;
+			if (batch.drain_budget) batch.drain_budget--;
 			if ((u32)(mailbox[90] - submitted) >= 64U) {
 				rx_uplink_publish(mailbox, &batch);
 				rx_ni_publish(mailbox);
@@ -1857,8 +1924,10 @@ static void __attribute__((section(".rxq"), noinline)) pe_rx_work_batch(volatile
 			}
 		}
 	}
-	if (rx_reorder_hdr(memory)->held_mask)
-		rx_reorder_poll(mailbox, memory, addresses, &batch, &submitted);
+	if (hdr->held_mask && !pre_busy && !hdr->drain_pending) {
+		if (!batch.drain_budget) batch.drain_budget = 4U;
+		rx_reorder_poll(mailbox, memory, addresses, &batch, &submitted, 1);
+	}
 	rx_uplink_publish(mailbox, &batch);
 	if (submitted != mailbox[90]) rx_ni_publish(mailbox);
 }

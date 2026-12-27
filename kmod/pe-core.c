@@ -1331,6 +1331,8 @@ int pe_probe_read_pelog(unsigned int core, struct rtl_pe_log_hdr *hdr_out,
 
 	if (magic == RTL_PE_LOG_MAGIC && mask == RTL_PE_LOG_MASK &&
 	    entries_out && max_entries) {
+		u32 wr_idx2, span;
+
 		dma_rmb();
 		ring = pe_engine->memory + RTL_PE_LOG_RING_OFFSET;
 		count = min_t(u32, wr_idx,
@@ -1344,6 +1346,23 @@ int pe_probe_read_pelog(unsigned int core, struct rtl_pe_log_hdr *hdr_out,
 			entries_out[i].meta = get_unaligned_le32(slot + 4);
 			entries_out[i].arg0 = get_unaligned_le32(slot + 8);
 			entries_out[i].arg1 = get_unaligned_le32(slot + 12);
+		}
+		dma_rmb();
+		wr_idx2 = get_unaligned_le32(base + 8);
+		span = (u32)(wr_idx2 - start);
+		if (span > RTL_PE_LOG_ENTRIES) {
+			/* Also trim the in-progress slot at wr_idx2 to avoid torn reads. */
+			u32 trim = min_t(u32, count,
+					 span - RTL_PE_LOG_ENTRIES + 1U);
+
+			hdr_out->drops += trim;
+			if (trim >= count) {
+				count = 0;
+			} else {
+				memmove(entries_out, entries_out + trim,
+					(count - trim) * sizeof(*entries_out));
+				count -= trim;
+			}
 		}
 		*count_out = count;
 	}

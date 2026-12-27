@@ -35,6 +35,8 @@ SECTIONS
         *(.text.rx_notify_done)
         *(.text.header_copy)
         *(.text.ni_mc_revoke)
+        *(.text.pe_log_emit)
+        *(.text.pe_log_mb_emit)
     }
     ASSERT(pe_main == 0xbfc00400, "PE entry trampoline must target pe_main")
     .rodata : { *(.rodata*) }
