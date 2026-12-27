@@ -4808,7 +4808,8 @@ static void wfo_traffic_work(struct work_struct *work)
 					 traffic_work);
 	u64 now_ns = ktime_get_ns();
 	u64 total = 0, peak = 0;
-	unsigned int macid, tid, best = 0, peers = 0, previous = pe->traffic_peer;
+	unsigned int macid, tid, best = 0, active_peers = 0,
+		     previous = pe->traffic_peer;
 	unsigned int batch_us = WFO_PE_HE160_TX_BATCH_US;
 	unsigned int batch_frames = WFO_PE_HE160_TX_BATCH_FRAMES;
 	bool was_wmm = pe->traffic_wmm.enabled, any_low_rate = false;
@@ -4842,7 +4843,6 @@ static void wfo_traffic_work(struct work_struct *work)
 		if (READ_ONCE(pe->ps_grant_pending[macid]) &&
 		    time_after(jiffies, READ_ONCE(pe->ps_grant_deadline[macid])))
 			queue_work_on(wfo_work_cpu(), system_wq, &pe->ps_work);
-		peers++;
 		for (tid = 0; tid < 8; tid++) {
 			u32 act = get_unaligned_le32(pe->tx.memory +
 						     RTL_AX_NI_TX_ACTIVITY +
@@ -4914,8 +4914,11 @@ static void wfo_traffic_work(struct work_struct *work)
 			best = macid;
 		}
 		p->rate = pe->peer_ra_rate[macid];
-		if (throughput > 2048 && wfo_rate_is_low(p->rate))
-			any_low_rate = true;
+		if (throughput > 2048) {
+			active_peers++;
+			if (wfo_rate_is_low(p->rate))
+				any_low_rate = true;
+		}
 
 		if (pe->host_ops->get_sta_caps(pe->host_ctx,
 					       pe->peer_addr[macid],
@@ -4983,7 +4986,7 @@ static void wfo_traffic_work(struct work_struct *work)
 		u8 cca = pe->host_ops->get_channel_busy(pe->host_ctx);
 		u32 edca = wfo_traffic_edca(peer, !!window, window,
 					    wfo_peer_flows(pe, macid),
-					    cca, peers, any_low_rate,
+					    cca, active_peers, any_low_rate,
 					    pe->edca_be_saved,
 					    pe->edca_be_valid,
 					    &pe->traffic_busy);
@@ -4994,7 +4997,7 @@ static void wfo_traffic_work(struct work_struct *work)
 		     edca == 0x00bc642b) &&
 		    peer->tx_kbits > (100U << 10) &&
 		    peer->rx_kbits >= (32U << 10)) {
-			edca = (peers <= 1 && !any_low_rate) ?
+			edca = (active_peers <= 1 && !any_low_rate) ?
 			       0x00bc642b : 0x005e642b;
 			batch_frames = WFO_PE_HE160_TX_BIDIR_BATCH_FRAMES;
 		}
