@@ -279,7 +279,7 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(
 		(is_2g ? 128U : (total_limit >> 1));
 	u32 wmm_thresh = mib->swq_wmm_tid_thresh ? mib->swq_wmm_tid_thresh : (total_limit >> 3);
 	u32 ps_peer_limit = mib->ps_peer_limit ? mib->ps_peer_limit :
-		(is_2g ? 48U : 64U);
+		(is_2g ? 128U : 1024U);
 	u32 tid_map = mib->tid_map, force_tid = mib->force_tid, tcp_ack_opt = mib->tcp_ack_opt;
 	sync();
 	/* Bound admission to one publish turn, amortizing the producer
@@ -502,7 +502,8 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ingest(
 			u32 peer_queued = *(u32 *)(memory + NI_PEER_QUEUED + macid * 4) + grouped;
 			u32 drop_reason = 0;
 			if (asleep) {
-				if (peer_queued >= ps_peer_limit || queued + grouped >= total_limit)
+				if (peer_queued >= ps_peer_limit ||
+				    queued + grouped >= total_limit - (total_limit >> 2))
 					drop_reason = 1;
 			} else {
 				u32 tid_queued = *(u32 *)(memory + NI_TID_QUEUED + queue * 4) + grouped;

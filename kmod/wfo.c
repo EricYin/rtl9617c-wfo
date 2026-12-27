@@ -1970,11 +1970,11 @@ static void wfo_mib_init_defaults(struct wfo_pe *pe)
 	if (pe->slot) {
 		pe->mib.swq_total_limit = 384U;
 		pe->mib.swq_tid_limit = 128U;
-		pe->mib.ps_peer_limit = 48U;
+		pe->mib.ps_peer_limit = 128U;
 		pe->mib.ps_timeout_sec = 4U;
 		pe->mib.rx_reorder_timeout_us = 60000U;
 	} else {
-		pe->mib.ps_peer_limit = 64U;
+		pe->mib.ps_peer_limit = 1024U;
 		pe->mib.ps_timeout_sec = WFO_PE_PS_TIMEOUT_SEC;
 		pe->mib.rx_reorder_timeout_us = 16000U;
 	}
@@ -8756,7 +8756,7 @@ static int wfo_dbg_tx_queue_show(struct seq_file *m, void *v)
 	u32 def_total = pe->slot ? 384U : 2048U;
 	u32 eff_total = pe->mib.swq_total_limit ?: def_total;
 	u32 def_tid = pe->slot ? 128U : (eff_total >> 1);
-	u32 def_ps_peer = pe->slot ? 48U : 64U;
+	u32 def_ps_peer = pe->slot ? 128U : 1024U;
 
 	mutex_lock(&pe->state_lock);
 	seq_printf(m, "swq_total_limit=%u\n", eff_total);
