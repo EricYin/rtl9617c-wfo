@@ -4694,14 +4694,20 @@ static u32 wfo_traffic_edca(const struct wfo_pe_traffic_peer *p, bool rx_ba,
 			return 0x00bc642b;
 		return 0x0138641f;
 	}
-	if (p->bandwidth == 3 && (p->tx_kbits >> 10) > 1300) {
-		if (peers <= 1 && !any_low_rate && rx_ba && rx_window <= 64)
-			return 0x01786615;
+	*busy = channel_busy >= 35 || (*busy && channel_busy >= 28);
+	if (p->he && p->bandwidth == 3 && (p->tx_kbits >> 10) > 400) {
 		if (any_low_rate)
 			return 0x005e642b;
-		return flows == 3 ? 0x00bc643f : 0x00bc863f;
+		if (peers > 1)
+			return 0x00bc642b;
+		if (rx_ba && rx_window <= 64)
+			return 0x0178642b;
+		/* Single clean HE160 STA bulk DL: keep IEEE 802.11 BE AIFS
+		 * (0x2b = 43 us, strictly behind AC_VO/AC_VI) so voice/SSH
+		 * QoS is never starved, while eliminating the 0x00bc863f
+		 * CWmin=63 / AIFS=63 us penalty (~346 us dead air per 6 ms). */
+		return *busy ? 0x0138642b : 0x0178532b;
 	}
-	*busy = channel_busy >= 35 || (*busy && channel_busy >= 28);
 	if (*busy) {
 		if (any_low_rate)
 			return 0x005e642b;
@@ -4984,11 +4990,12 @@ static void wfo_traffic_work(struct work_struct *work)
 
 		if (pe->chip == RTL9617C_WFO_CHIP_8852C && peer->he &&
 		    peer->bandwidth == 3 &&
-		    (edca == 0x0138642b || edca == 0x00bc642b) &&
+		    (edca == 0x0178532b || edca == 0x0138642b ||
+		     edca == 0x00bc642b) &&
 		    peer->tx_kbits > (100U << 10) &&
-		    peer->rx_kbits >= 1024) {
+		    peer->rx_kbits >= (32U << 10)) {
 			edca = (peers <= 1 && !any_low_rate) ?
-			       0x0138863f : 0x00bc863f;
+			       0x00bc642b : 0x005e642b;
 			batch_frames = WFO_PE_HE160_TX_BIDIR_BATCH_FRAMES;
 		}
 		if (wfo_read32(pe, WFO_PE_EDCA_BE_REG) != edca)
