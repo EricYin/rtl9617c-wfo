@@ -332,6 +332,7 @@ static void __attribute__((noinline)) pe_rpq(volatile u32 *mailbox, u8 *memory)
 			word(out + 4, (wd & ~0x3fffU) | forwarded);
 			sync();
 			mailbox[73] = (producer + 1) & 255;
+			sync();
 			if (producer == mailbox[74]) rpq_event(mailbox);
 		}
 	}

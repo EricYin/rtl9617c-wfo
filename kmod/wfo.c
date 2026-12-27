@@ -3057,6 +3057,7 @@ static void wfo_rx_forward_drain(struct wfo_pe *pe)
 {
 	u32 consumer = pe_tx_mb_read(pe, 296) & (WFO_PE_RX_ENTRIES - 1);
 	u32 budget = 256;
+	bool drained = false;
 
 	while (budget-- && consumer != (pe_tx_mb_read(pe, 292) & (WFO_PE_RX_ENTRIES - 1))) {
 		struct rtl9617c_wfo_rx_meta meta = {};
@@ -3095,7 +3096,10 @@ advance:
 		consumer = (consumer + 1) & (WFO_PE_RX_ENTRIES - 1);
 		dma_mb();
 		pe_tx_mb_write(pe, 296, consumer);
+		drained = true;
 	}
+	if (drained)
+		dma_mb();
 }
 
 static void wfo_rdu_sync(struct wfo_pe *pe)
@@ -4100,7 +4104,8 @@ static void wfo_traffic_amsdu(struct wfo_pe_traffic_peer *p)
 	if (p->bandwidth == 3 && tp > 1300)
 		num = p->max_num <= 4 ? p->max_num : 7;
 	else if (!p->mode)
-		num = (p->he && p->band5g) ? p->max_num : 0;
+		num = (p->he && p->band5g && (!p->rate || wfo_traffic_high_rate(p))) ?
+		      p->max_num : 0;
 	else if (tp > (p->band5g ? 600 : 300) || wfo_traffic_high_rate(p))
 		num = p->max_num;
 	else if (tp > (p->band5g ? 300 : 100))
@@ -4321,7 +4326,7 @@ static void wfo_traffic_work(struct work_struct *work)
 		    peer->bandwidth == 3 && peer->rx_kbits > (1024U << 10))
 			batch_us = WFO_PE_HE160_TX_BULK_RX_BATCH_US;
 	}
-	if (macid && !pe->traffic_wmm.enabled) {
+	if (macid && !pe->peer_client[macid] && !pe->traffic_wmm.enabled) {
 		struct wfo_pe_traffic_peer *peer = &pe->traffic[macid];
 		u16 window = pe->peer_rx_ba0[macid];
 		u8 cca = pe->host_ops->get_channel_busy(pe->host_ctx);
@@ -4331,18 +4336,16 @@ static void wfo_traffic_work(struct work_struct *work)
 
 		if (pe->chip == RTL9617C_WFO_CHIP_8852C && peer->he &&
 		    peer->bandwidth == 3 && edca == 0x0138642b &&
-		    peer->tx_kbits > (100U << 10)) {
-			if (peer->rx_kbits >= 1024) {
-				edca = 0x0138863f;
-				batch_frames = WFO_PE_HE160_TX_BIDIR_BATCH_FRAMES;
-			} else {
-				edca = 0x01ff4322;
-			}
+		    peer->tx_kbits > (100U << 10) &&
+		    peer->rx_kbits >= 1024) {
+			edca = 0x0138863f;
+			batch_frames = WFO_PE_HE160_TX_BIDIR_BATCH_FRAMES;
 		}
 		if (wfo_read32(pe, WFO_PE_EDCA_BE_REG) != edca)
 			wfo_write32(pe, WFO_PE_EDCA_BE_REG, edca);
-	} else if (!macid && !pe->traffic_wmm.enabled && (previous || was_wmm) &&
-		   pe->edca_be_valid) {
+	} else if ((!macid || pe->peer_client[macid]) &&
+		   !pe->traffic_wmm.enabled && pe->edca_be_valid &&
+		   (previous || was_wmm || (macid && pe->peer_client[macid]))) {
 		pe->traffic_busy = false;
 		if (wfo_read32(pe, WFO_PE_EDCA_BE_REG) != pe->edca_be_saved)
 			wfo_write32(pe, WFO_PE_EDCA_BE_REG, pe->edca_be_saved);
