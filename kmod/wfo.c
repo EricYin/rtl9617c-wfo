@@ -1974,7 +1974,8 @@ static void wfo_mib_init_defaults(struct wfo_pe *pe)
 		pe->mib.ps_timeout_sec = 4U;
 		pe->mib.rx_reorder_timeout_us = 60000U;
 	} else {
-		pe->mib.ps_peer_limit = 1024U;
+		pe->mib.swq_tid_limit = 1792U;
+		pe->mib.ps_peer_limit = 1536U;
 		pe->mib.ps_timeout_sec = WFO_PE_PS_TIMEOUT_SEC;
 		pe->mib.rx_reorder_timeout_us = 16000U;
 	}
@@ -4417,26 +4418,36 @@ static bool wfo_traffic_wmm_update(struct wfo_pe_traffic_wmm *w,
 {
 	u64 elapsed_ms = div_u64(now_ns - w->sample_ns, NSEC_PER_MSEC);
 	unsigned int i;
+	bool hi_prio = false;
 	u8 streams = 0;
 
 	if (!elapsed_ms)
 		return w->enabled;
 	w->sample_ns = now_ns;
 	for (i = 0; i < 4; i++) {
-		u32 pps_thresh = i >= 2 ? 20U : 200U;
+		u32 pps_thresh = i == 3 ? 40U : i == 2 ? 80U : 200U;
 		u32 delta = (u32)(ac[i] - w->ac_seen[i]);
 
-		if (delta && (u64)delta * 1000ULL >= (u64)pps_thresh * elapsed_ms)
+		if (delta && (u64)delta * 1000ULL >= (u64)pps_thresh * elapsed_ms) {
 			streams++;
+			if (i >= 2)
+				hi_prio = true;
+		}
 		w->ac_seen[i] = ac[i];
 	}
-	if (streams > 1) {
+	/* Only enter WMM contention mode (zero BE TXOP + SWQ quota) when
+	 * higher-priority VI/VO traffic sustains concurrency with another AC
+	 * for >=400 ms. Concurrent BE + lower-priority BK (e.g. ISP/CDN DSCP
+	 * CS1 marking) must not strip BE TXOP; swq_tid_limit already keeps BE
+	 * from exhausting SWQ against BK. */
+	if (streams > 1 && hi_prio) {
 		u64 hold_ms = w->hold_ms + elapsed_ms;
 
 		w->hold_ms = hold_ms >= 400 ? 6400 : (u32)hold_ms;
 		if (streams > w->streams)
 			w->streams = streams;
-		w->enabled = true;
+		if (w->hold_ms >= 400)
+			w->enabled = true;
 	} else {
 		w->hold_ms = w->hold_ms > elapsed_ms ?
 			     w->hold_ms - (u32)elapsed_ms : 0;
@@ -4668,10 +4679,11 @@ static u32 wfo_traffic_edca(const struct wfo_pe_traffic_peer *p, bool rx_ba,
 			    u32 saved_be, bool saved_valid, bool *busy)
 {
 	u32 aifs_2g = saved_valid ? (saved_be & 0xffU) : 0x25U;
+	u32 eff_tx = max(p->tx_kbits, p->smooth_tx);
 
 	if (p->rx_kbits > 8192 && p->tx_kbits <= p->rx_kbits * 4)
 		return p->band5g ? 0x642bU : (0x6400U | aifs_2g);
-	if (p->tx_kbits <= 8192 && p->rx_kbits <= 8192) {
+	if (eff_tx <= 8192 && p->rx_kbits <= 8192) {
 		*busy = false;
 		return saved_valid ? saved_be :
 		       (p->band5g ? 0x003f642bU : (0x6400U | aifs_2g));
@@ -4695,7 +4707,7 @@ static u32 wfo_traffic_edca(const struct wfo_pe_traffic_peer *p, bool rx_ba,
 		return 0x0138641f;
 	}
 	*busy = channel_busy >= 35 || (*busy && channel_busy >= 28);
-	if (p->he && p->bandwidth == 3 && (p->tx_kbits >> 10) > 400) {
+	if (p->he && p->bandwidth == 3 && (eff_tx >> 10) > 400) {
 		if (any_low_rate)
 			return 0x005e642b;
 		if (peers > 1)
@@ -4907,7 +4919,7 @@ static void wfo_traffic_work(struct work_struct *work)
 						       RTL_AX_RX_PEER_BYTES +
 						       macid * 4);
 		wfo_traffic_sample(p, tx_bytes, rx_bytes, tx_pkts, now_ns);
-		throughput = (u64)p->tx_kbits + p->rx_kbits;
+		throughput = (u64)max(p->tx_kbits, p->smooth_tx) + p->rx_kbits;
 		total += throughput;
 		if (throughput > peak || (throughput == peak && macid == previous)) {
 			peak = throughput;
@@ -8896,7 +8908,7 @@ static ssize_t wfo_dbg_tx_queue_write(struct file *file,
 			}
 			WRITE_ONCE(pe->mib.wmm_quota, val);
 		} else if (!strcmp(tok, "ps_peer_limit")) {
-			if (val > 1024U) {
+			if (val > 1536U) {
 				ret = -EINVAL;
 				goto unlock;
 			}
