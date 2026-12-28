@@ -687,7 +687,6 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 		dw10 |= BIT(8) | ((aggregation >> 16) & 127);
 		if (flags & BIT(16)) dw0 |= BIT(6);
 		else {
-			dw1 |= BIT(6);
 			dw4 = request[6] << 16;
 			dw5 = request[6] >> 16 | request[7] << 16;
 		}
