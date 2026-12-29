@@ -711,9 +711,14 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 	if (!short_wd) {
 		word(page + 32, (rate & BIT(20) ? 0 : BIT(9) | BIT(10)) |
 			(rate & BIT(21) ? BIT(11) : 0));
-		/* Original TXSC keeps oversized MPDU retries within their PHY family. */
+		/* Original TXSC keeps oversized MPDU retries within their PHY family;
+		 * smaller long-WD MPDUs still obey the radio's minimum retry rate
+		 * (e.g. OFDM6 on 5 GHz instead of CCK1). */
+		u32 min_rty_rate = *(const volatile u32 *)(memory + RTL_AX_PE_MIB + 0x34);
+		u32 rty_lowest = (packet & 0x3fff) > 2300 ? (rate & 0x180U) :
+				 (min_rty_rate & 0x1ffU);
 		word(page + 36, ((flags & BIT(14)) ? BIT(11) : 0) | (aggregate ? (aggregate - 1) & 255 : 0) |
-			((packet & 0x3fff) > 2300 ? (rate & 0x180U) << 16 : 0));
+			(rty_lowest << 16));
 		word(page + 40, dw10);
 		/* Request hardware RTS for ACKed unicast on the four AC rings.
 		 * Dynamic SMPS also requires RTS regardless of the ring.

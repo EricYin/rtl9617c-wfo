@@ -1445,6 +1445,8 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_can_drop(
 	u32 offset = 4 + (wd & BIT(31) ? 32 : 16) + ((wd >> 14) & 3) * 2 +
 		((wd >> 28) & 7) * 16 + (wd & BIT(23) ? 4 : 0);
 	u32 len = wd & 0x3fff;
+	if (!len)
+		return 1;
 	return len >= 10 && offset + len <= written &&
 	       !(crypto & BIT(0)) && !(buffer[offset + 4] & 1);
 }
@@ -1511,6 +1513,12 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_needs_arm_barr
 	 * QoS reorder nor change unicast peer PS. */
 	if ((fc == 0x80 || fc == 0x40 || fc == 0x50) && len >= 24 &&
 	    !(buffer[offset + 1] & 0x47) && !(buffer[offset + 22] & 15)) return 0;
+	/* Unprotected, unfragmented, awake VHT/HE Action No Ack (e.g. SU-BFER
+	 * compressed beamforming reports) are consumed by BB/MAC hardware and
+	 * must not trigger global PE0 Barrier 1 stalls or BA reorder flushes. */
+	if (fc == 0xe0 && len >= 25 &&
+	    !(buffer[offset + 1] & 0x54) && !(buffer[offset + 22] & 15) &&
+	    (buffer[offset + 24] == 21 || buffer[offset + 24] == 30)) return 0;
 	/* Legacy non-QoS Data from an awake non-shortcut STA stays strictly FIFO
 	 * on RX_SLOW_RING and must never trigger a global PE0 Barrier 1 stall. */
 	if (fc == 0x08 && !(buffer[offset + 1] & 0x10) && len >= 24 &&
@@ -1828,8 +1836,9 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	u8 *buffer = uncached(buffer_dma);
 	u32 wd = *(u32 *)(buffer + 4), type = (wd >> 24) & 15;
 	u32 drop_fast = ((item & RTL_AX_RX_WORK_OLD) && type == 8) ||
-		(!type && ((*(u32 *)(buffer + 16) & (BIT(0) | BIT(9))) != BIT(0)) &&
-		 rx_can_drop(buffer, wd));
+		(!type && (!(wd & 0x3fff) ||
+		 (((*(u32 *)(buffer + 16) & (BIT(0) | BIT(9))) != BIT(0)) &&
+		  rx_can_drop(buffer, wd))));
 	u32 physts_skip = !drop_fast && type == 1 && !software_only && mailbox[88] && mailbox[93] ?
 		rx_physts_skip(mailbox, memory, buffer, wd, batch) : 0;
 	u32 reorder = 0, no_ba = 0, keep_held = 0;

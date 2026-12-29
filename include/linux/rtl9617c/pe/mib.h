@@ -37,7 +37,8 @@ struct rtl_ax_pe_mib {
 	unsigned int force_tid;			/* +0x28: BIT(31)|tid */
 	unsigned int tcp_ack_opt;		/* +0x2c: BIT(0)=bypass, BIT(1)=boost [10:8], BIT(2)=IPv6 */
 	unsigned int ps_peer_limit;		/* +0x30: def 1024 (5G) / 128 (2.4G) */
-	unsigned int reserved_tx[3];		/* +0x34..+0x3f */
+	unsigned int min_rty_rate;		/* +0x34: DW9 DATA_RTY_LOWEST_RATE (0=CCK1, 4=OFDM6) */
+	unsigned int reserved_tx[2];		/* +0x38..+0x3f */
 	/* RX tuning (+0x40..+0x5f) */
 	unsigned int rx_reorder_timeout_us;	/* +0x40: def 16000 (5G) / 60000 (2.4G) */
 	unsigned int rx_reorder_search_limit;	/* +0x44: def 16 */

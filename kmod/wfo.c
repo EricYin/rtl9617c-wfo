@@ -365,6 +365,7 @@ struct wfo_mib_cfg {
 	u32 force_tid;
 	u32 tcp_ack_opt;
 	u32 ps_peer_limit;
+	u32 min_rty_rate;
 	u32 rx_reorder_timeout_us;
 	u32 rx_reorder_search_limit;
 	u32 rx_physts_interval_us;
@@ -2078,6 +2079,8 @@ static void wfo_mib_init_defaults(struct wfo_pe *pe)
 	pe->mib.tx_wake = WFO_PE_TX_WAKE;
 	pe->mib.txreq_stop = WFO_PE_TX_REQ_STOP;
 	pe->mib.tcp_ack_opt = RTL_AX_PE_TCP_ACK_BYPASS;
+	pe->mib.min_rty_rate = pe->chip == RTL9617C_WFO_CHIP_8852C ?
+			       WFO_HW_RATE_OFDM6 : WFO_HW_RATE_CCK1;
 	if (pe->slot) {
 		pe->mib.swq_total_limit = 384U;
 		pe->mib.swq_tid_limit = 128U;
@@ -2127,6 +2130,7 @@ static void wfo_mib_write_mem(void *mem, const struct wfo_mib_cfg *cfg)
 	put_unaligned_le32(cfg->force_tid, mib + 0x28);
 	put_unaligned_le32(cfg->tcp_ack_opt, mib + 0x2c);
 	put_unaligned_le32(cfg->ps_peer_limit, mib + 0x30);
+	put_unaligned_le32(cfg->min_rty_rate, mib + 0x34);
 	put_unaligned_le32(cfg->rx_reorder_timeout_us, mib + 0x40);
 	put_unaligned_le32(cfg->rx_reorder_search_limit, mib + 0x44);
 	put_unaligned_le32(cfg->rx_physts_interval_us, mib + 0x48);
@@ -6118,7 +6122,7 @@ static void wfo_key(void *wfo_ctx, u8 macid, u8 keyidx, u8 hw_key_idx, u64 tx_pn
 		u32 w4 = ((u32)macid << 24) | BIT(18) | BIT(16) |
 			 ((u32)pe->checksum_enabled << 17) |
 			 ((u32)pe->peer_client[macid] << 23);
-		bool was_has_key;
+		bool was_has_key, was_ni_armed;
 		u8 old_hw_key_idx;
 
 		mutex_lock(&pe->uplink_lock);
@@ -6130,22 +6134,25 @@ static void wfo_key(void *wfo_ctx, u8 macid, u8 keyidx, u8 hw_key_idx, u64 tx_pn
 		pe->uplink_pending_tids[macid] = 0;
 		spin_lock_irqsave(&pe->lock, flags);
 		was_has_key = pe->peer_has_key[macid];
+		was_ni_armed = pe->tx.memory &&
+			       !!get_unaligned_le32(pe->tx.memory + 0x11a00 + macid * 4);
 		old_hw_key_idx = (pe->peer_key_word[macid] >> 16) & 127U;
 		if (was_has_key && !keep_hw_pn)
 			WRITE_ONCE(pe->peer_has_key[macid], false);
 		spin_unlock_irqrestore(&pe->lock, flags);
 		mutex_unlock(&pe->uplink_lock);
 
-		/* Replacing an active key: withdraw NI/FE route and drain in-flight
-		 * NI & ARM MPDUs for the old key BEFORE writing the new key & PN. */
-		if (was_has_key && !keep_hw_pn) {
+		/* Replacing an active key or installing a key after premature
+		 * authorization (e.g. 802.11r FT): withdraw NI/FE route and
+		 * drain in-flight NI & ARM MPDUs BEFORE writing the new key & PN. */
+		if ((was_has_key || was_ni_armed) && !keep_hw_pn) {
 			if (pe->tx.memory) {
 				put_unaligned_le32(0, pe->tx.memory + 0x11a00 + macid * 4);
 				dma_wmb();
 			}
 			wfo_route_peer(pe, macid, false);
 			wfo_drain_peer_ni(pe, macid);
-			if (!in_atomic())
+			if (was_has_key && !in_atomic())
 				wfo_flush_key(pe, old_hw_key_idx);
 		}
 
@@ -8064,7 +8071,7 @@ static void *wfo_probe_radio(const struct rtl9617c_wfo_radio_info *info,
 		hw_caps->max_tx_fragments = wfo_is_8852c_mac(pe) ?
 					    WFO_PE_TX_MAX_DMA_SEGMENTS + 1 :
 					    WFO_PE_TX_WP_ADDRESS_MAX - 1;
-		hw_caps->max_rx_agg_subframes = wfo_is_8852c_mac(pe) ? 256 : 0;
+		hw_caps->max_rx_agg_subframes = is_5g ? 256 : 0;
 		hw_caps->tx_sk_pacing_shift = is_5g ? 5 : 6;
 	}
 
