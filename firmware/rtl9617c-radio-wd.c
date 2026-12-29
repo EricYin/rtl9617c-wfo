@@ -14,7 +14,7 @@ struct packed_word { u32 value; } __attribute__((packed));
 #define PE_NS_PER_SEC 1000000000U
 #define PE_HB_TARGET_NS 100000000U
 #define PE_WIN_TARGET_NS 200000000U
-#define PE_PTP_POLL_DIV 2048U
+#define PE_PTP_POLL_DIV 512U
 #define PE_CTRL_HEARTBEAT 150U
 #define PE_CTRL_UPTIME_MS 151U
 #define PE_CTRL_WIN_CYCLES 152U
@@ -1066,10 +1066,22 @@ static void __attribute__((section(".rxq"), noinline, minsize)) wfo_telemetry_sa
 	*fallback_loops = 0;
 	u32 hb_elapsed = wfo_delta_ns(now_ns, *hb_start);
 	if (hb_elapsed >= PE_HB_TARGET_NS) {
-		control[PE_CTRL_UPTIME_MS] = control[PE_CTRL_UPTIME_MS] + (hb_elapsed / 1000000U);
-		sync();
-		control[PE_CTRL_HEARTBEAT] = control[PE_CTRL_HEARTBEAT] + 1U;
-		*hb_start = now_ns;
+		if (hb_elapsed < PE_HB_TARGET_NS * 2U) {
+			u32 next_hb = *hb_start + PE_HB_TARGET_NS;
+
+			if (next_hb >= PE_NS_PER_SEC)
+				next_hb -= PE_NS_PER_SEC;
+			control[PE_CTRL_UPTIME_MS] = control[PE_CTRL_UPTIME_MS] + 100U;
+			sync();
+			control[PE_CTRL_HEARTBEAT] = control[PE_CTRL_HEARTBEAT] + 1U;
+			*hb_start = next_hb;
+		} else {
+			control[PE_CTRL_UPTIME_MS] =
+				control[PE_CTRL_UPTIME_MS] + (hb_elapsed / 1000000U);
+			sync();
+			control[PE_CTRL_HEARTBEAT] = control[PE_CTRL_HEARTBEAT] + 1U;
+			*hb_start = now_ns;
+		}
 	}
 	u32 elapsed = wfo_delta_ns(now_ns, *win_start);
 	if (elapsed >= PE_WIN_TARGET_NS) {
@@ -1330,14 +1342,13 @@ void __attribute__((section(".text.main"))) pe_main(volatile u32 *control)
 			did_work = 1;
 		}
 	next_slot:
-		if (did_work) {
+		if (did_work && (slot_prof_on || !(++active_polls & 31U))) {
 			idle_polls = 0;
-			if (slot_prof_on || !(++active_polls & 31U))
-				wfo_telemetry_sample(control, have_now ? sample_now : wfo_hw_ns(),
-						     &win_start, &hb_start, &prev_ns, &win_busy, &fallback_loops);
+			wfo_telemetry_sample(control, have_now ? sample_now : wfo_hw_ns(),
+					     &win_start, &hb_start, &prev_ns, &win_busy, &fallback_loops);
 		} else if (++idle_polls >= PE_PTP_POLL_DIV) {
 			idle_polls = 0;
-			wfo_telemetry_sample(control, wfo_hw_ns(),
+			wfo_telemetry_sample(control, have_now ? sample_now : wfo_hw_ns(),
 					     &win_start, &hb_start, &prev_ns, &win_busy, &fallback_loops);
 		}
 	}

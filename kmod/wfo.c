@@ -953,6 +953,9 @@ static void wfo_watchdog_work_fn(struct work_struct *work)
 			u8 strikes = READ_ONCE(wfo_stall_strikes[core]) + 1;
 
 			WRITE_ONCE(wfo_stall_strikes[core], strikes);
+			pr_warn("rtl9617c-wfo: PE%u heartbeat stalled (hb=%u uptime_ms=%u util=%u/1000 strike=%u/2)\n",
+				core, st.heartbeat, st.uptime_ms,
+				st.util_permille, strikes);
 			if (strikes >= 2) {
 				wfo_schedule_recovery(RTL9617C_WFO_EV_HANG,
 						      core, "hb_stall");
@@ -963,7 +966,10 @@ static void wfo_watchdog_work_fn(struct work_struct *work)
 
 			WRITE_ONCE(wfo_stall_strikes[core], 0);
 			WRITE_ONCE(wfo_slow_strikes[core], strikes);
-			if (strikes >= 2) {
+			pr_warn("rtl9617c-wfo: PE%u heartbeat slow (delta=%u hb=%u uptime_ms=%u util=%u/1000 strike=%u/3)\n",
+				core, delta, st.heartbeat, st.uptime_ms,
+				st.util_permille, strikes);
+			if (strikes >= 3) {
 				wfo_schedule_recovery(RTL9617C_WFO_EV_HANG,
 						      core, "hb_slow");
 				break;
