@@ -868,14 +868,138 @@ unlock_lifecycle:
 
 static int pe_probe_stop_locked(struct pe_probe *pe);
 
-int pe_probe_start(struct pe_probe *pe)
+static int pe_probe_boot_engine_locked(struct pe_probe *pe_engine,
+				       unsigned int core)
 {
-	struct pe_probe *pe_engine;
 	const struct firmware *fw = NULL;
 	const char *image;
 	const u32 *program;
+	u32 address, status;
+	int ret;
+
+	if (pe_engine->configured)
+		return 0;
+
+	image = core ? RTL9617C_PE_TX_FW : RTL9617C_PE_RX_FW;
+	ret = request_firmware(&fw, image, &pe_engine->device->dev);
+	if (ret) {
+		pr_err("rtl9617c-pe-radio: failed to load %s: %d\n",
+		       image, ret);
+		return ret;
+	}
+	if (fw->size < RTL9617C_PE_FW_MIN_BYTES || (fw->size & 3) ||
+	    fw->size > RTL9617C_PE_FW_MAX_BYTES) {
+		pr_err("rtl9617c-pe-radio: invalid firmware size %zu\n",
+		       fw->size);
+		release_firmware(fw);
+		return -EINVAL;
+	}
+
+	mutex_lock(&pe_engine_lock);
+	pe_engine->fault_reported = false;
+	memset(pe_engine->memory, 0, PE_PROBE_BYTES);
+	put_unaligned_le32(RTL_PE_LOG_MAGIC,
+			   pe_engine->memory + RTL_PE_LOG_OFFSET + 0);
+	put_unaligned_le32(RTL_PE_LOG_MASK,
+			   pe_engine->memory + RTL_PE_LOG_OFFSET + 4);
+	put_unaligned_le32(0,
+			   pe_engine->memory + RTL_PE_LOG_OFFSET + 8);
+	put_unaligned_le32(READ_ONCE(pe_pelog_mask),
+			   pe_engine->memory + RTL_PE_LOG_OFFSET + 12);
+	program = (const u32 *)fw->data;
+	memcpy(pe_engine->memory, fw->data, fw->size);
+	put_unaligned_le32(pe_fault_notify_address,
+			   pe_engine->memory + PE_PROBE_MAILBOX + 40);
+	address = (u32)(pe_engine->dma + PE_PROBE_MAILBOX) | 0xa0000000U;
+	put_unaligned_le32(le32_to_cpu((__force __le32)program[0]) | (address >> 16),
+			   pe_engine->memory);
+	put_unaligned_le32(le32_to_cpu((__force __le32)program[1]) | (address & 0xffff),
+			   pe_engine->memory + 4);
+	if (!(le32_to_cpu((__force __le32)program[2]) & 0xffffU))
+		put_unaligned_le32(le32_to_cpu((__force __le32)program[2]) |
+				   (((u32)pe_engine->dma | 0x80000000U) >> 16),
+				   pe_engine->memory + 8);
+	put_unaligned_le32(le32_to_cpu((__force __le32)program[0x380 / 4]) |
+			   (address >> 16),
+			   pe_engine->memory + 0x380);
+	put_unaligned_le32(le32_to_cpu((__force __le32)program[0x384 / 4]) |
+			   (address & 0xffff),
+			   pe_engine->memory + 0x384);
+	release_firmware(fw);
+	dma_wmb();
+
+	ret = pe_probe_core_start(pe_engine);
+	if (ret) {
+		pe_probe_core_stop(pe_engine);
+		pe_engine->configured = false;
+		mutex_unlock(&pe_engine_lock);
+		return ret;
+	}
+	mutex_unlock(&pe_engine_lock);
+
+	ret = read_poll_timeout(get_unaligned_le32, status,
+				status == PE_PROBE_MAGIC ||
+				get_unaligned_le32(pe_engine->memory +
+						   PE_PROBE_MAILBOX + 36),
+				10, 100000, false,
+				pe_engine->memory + PE_PROBE_MAILBOX);
+	if (get_unaligned_le32(pe_engine->memory + PE_PROBE_MAILBOX + 36)) {
+		pe_probe_report_faults();
+		ret = -EIO;
+	}
+	if (ret) {
+		pr_err("rtl9617c-pe-radio: PE%u boot timeout (status=%08x rst=%08x ram=%08x AXI_ctrl=%08x AXI_debug=%08x)\n",
+		       core, status,
+		       pe_probe_read_reset(pe_engine),
+		       readl(pe_engine->ram),
+		       readl(pe_engine->debug),
+		       readl(pe_engine->debug + 4));
+		mutex_lock(&pe_engine_lock);
+		pe_probe_core_stop(pe_engine);
+		pe_engine->configured = false;
+		mutex_unlock(&pe_engine_lock);
+		return ret;
+	}
+	{
+		unsigned long fflags;
+
+		spin_lock_irqsave(&pe_fault_lock, fflags);
+		pe_last_exc_cause[core] = 0;
+		pe_last_exc_epc[core] = 0;
+		pe_last_exc_badvaddr[core] = 0;
+		pe_last_exc_status[core] = 0;
+		spin_unlock_irqrestore(&pe_fault_lock, fflags);
+	}
+	pr_info("rtl9617c-pe-radio: PE%u booted (%s, magic=%08x, dma=%pad)\n",
+		core, image, status, &pe_engine->dma);
+	return 0;
+}
+
+int pe_probe_prepare(struct pe_probe *pe)
+{
+	struct pe_probe *pe_engine;
+	int ret;
+
+	if (!pe || pe->core >= 2 || !pe->memory)
+		return -EINVAL;
+
+	mutex_lock(&pe_lifecycle_lock);
+	pe_engine = pe_engines[pe->core];
+	if (!pe_engine) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	ret = pe_probe_boot_engine_locked(pe_engine, pe->core);
+unlock:
+	mutex_unlock(&pe_lifecycle_lock);
+	return ret;
+}
+
+int pe_probe_start(struct pe_probe *pe)
+{
+	struct pe_probe *pe_engine;
 	u8 *control;
-	u32 address, status, generation;
+	u32 status, generation;
 	int ret;
 
 	if (!pe || pe->core >= 2 || !pe->memory)
@@ -888,101 +1012,9 @@ int pe_probe_start(struct pe_probe *pe)
 		goto unlock;
 	}
 
-	if (!pe_engine->configured) {
-		image = pe->core ? RTL9617C_PE_TX_FW : RTL9617C_PE_RX_FW;
-		ret = request_firmware(&fw, image,
-				       &pe_engine->device->dev);
-		if (ret) {
-			pr_err("rtl9617c-pe-radio: failed to load %s: %d\n",
-			       image, ret);
-			goto unlock;
-		}
-		if (fw->size < RTL9617C_PE_FW_MIN_BYTES || (fw->size & 3) ||
-		    fw->size > RTL9617C_PE_FW_MAX_BYTES) {
-			pr_err("rtl9617c-pe-radio: invalid firmware size %zu\n",
-			       fw->size);
-			release_firmware(fw);
-			ret = -EINVAL;
-			goto unlock;
-		}
-
-		mutex_lock(&pe_engine_lock);
-		pe_engine->fault_reported = false;
-		memset(pe_engine->memory, 0, PE_PROBE_BYTES);
-		put_unaligned_le32(RTL_PE_LOG_MAGIC,
-				   pe_engine->memory + RTL_PE_LOG_OFFSET + 0);
-		put_unaligned_le32(RTL_PE_LOG_MASK,
-				   pe_engine->memory + RTL_PE_LOG_OFFSET + 4);
-		put_unaligned_le32(0,
-				   pe_engine->memory + RTL_PE_LOG_OFFSET + 8);
-		put_unaligned_le32(READ_ONCE(pe_pelog_mask),
-				   pe_engine->memory + RTL_PE_LOG_OFFSET + 12);
-		program = (const u32 *)fw->data;
-		memcpy(pe_engine->memory, fw->data, fw->size);
-		put_unaligned_le32(pe_fault_notify_address,
-				   pe_engine->memory + PE_PROBE_MAILBOX + 40);
-		address = (u32)(pe_engine->dma + PE_PROBE_MAILBOX) | 0xa0000000U;
-		put_unaligned_le32(le32_to_cpu((__force __le32)program[0]) | (address >> 16),
-				   pe_engine->memory);
-		put_unaligned_le32(le32_to_cpu((__force __le32)program[1]) | (address & 0xffff),
-				   pe_engine->memory + 4);
-		if (!(le32_to_cpu((__force __le32)program[2]) & 0xffffU))
-			put_unaligned_le32(le32_to_cpu((__force __le32)program[2]) |
-					   (((u32)pe_engine->dma | 0x80000000U) >> 16),
-					   pe_engine->memory + 8);
-		put_unaligned_le32(le32_to_cpu((__force __le32)program[0x380 / 4]) |
-				   (address >> 16),
-				   pe_engine->memory + 0x380);
-		put_unaligned_le32(le32_to_cpu((__force __le32)program[0x384 / 4]) |
-				   (address & 0xffff),
-				   pe_engine->memory + 0x384);
-		release_firmware(fw);
-		dma_wmb();
-
-		ret = pe_probe_core_start(pe_engine);
-		if (ret) {
-			pe_probe_core_stop(pe_engine);
-			pe_engine->configured = false;
-			mutex_unlock(&pe_engine_lock);
-			goto unlock;
-		}
-		mutex_unlock(&pe_engine_lock);
-		ret = read_poll_timeout(get_unaligned_le32, status,
-					status == PE_PROBE_MAGIC ||
-					get_unaligned_le32(pe_engine->memory +
-							   PE_PROBE_MAILBOX + 36),
-					10, 100000, false,
-					pe_engine->memory + PE_PROBE_MAILBOX);
-		if (get_unaligned_le32(pe_engine->memory + PE_PROBE_MAILBOX + 36)) {
-			pe_probe_report_faults();
-			ret = -EIO;
-		}
-		if (ret) {
-			pr_err("rtl9617c-pe-radio: PE%u boot timeout (status=%08x rst=%08x ram=%08x AXI_ctrl=%08x AXI_debug=%08x)\n",
-			       pe->core, status,
-			       pe_probe_read_reset(pe_engine),
-			       readl(pe_engine->ram),
-			       readl(pe_engine->debug),
-			       readl(pe_engine->debug + 4));
-			mutex_lock(&pe_engine_lock);
-			pe_probe_core_stop(pe_engine);
-			pe_engine->configured = false;
-			mutex_unlock(&pe_engine_lock);
-			goto unlock;
-		}
-		{
-			unsigned long fflags;
-
-			spin_lock_irqsave(&pe_fault_lock, fflags);
-			pe_last_exc_cause[pe->core] = 0;
-			pe_last_exc_epc[pe->core] = 0;
-			pe_last_exc_badvaddr[pe->core] = 0;
-			pe_last_exc_status[pe->core] = 0;
-			spin_unlock_irqrestore(&pe_fault_lock, fflags);
-		}
-		pr_info("rtl9617c-pe-radio: PE%u booted (%s, magic=%08x, dma=%pad)\n",
-			pe->core, image, status, &pe_engine->dma);
-	}
+	ret = pe_probe_boot_engine_locked(pe_engine, pe->core);
+	if (ret)
+		goto unlock;
 
 	control = pe_engine->memory + PE_PROBE_MAILBOX;
 	generation = get_unaligned_le32(control + (142 + pe->slot) * 4) + 1;

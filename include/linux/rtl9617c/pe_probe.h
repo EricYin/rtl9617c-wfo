@@ -73,6 +73,7 @@ struct pe_probe {
 
 int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core);
 int pe_probe_set_bar(struct pe_probe *pe, u32 bar2_phys);
+int pe_probe_prepare(struct pe_probe *pe);
 int pe_probe_start(struct pe_probe *pe);
 int pe_probe_stop(struct pe_probe *pe);
 int pe_probe_stop_timeout(struct pe_probe *pe, unsigned int timeout_us);

@@ -118,29 +118,48 @@ enum wfo_sta_queue_mode {
 #define  B_AX_RXHCI_EN_V1		BIT(15)
 #define  B_AX_STOP_AXI_MST		BIT(17)
 #define R_AX_HAXI_DMA_STOP1		0x1010U
-#define  B_AX_STOP_RXQ			BIT(0)
-#define  B_AX_STOP_RPQ			BIT(1)
 #define  B_AX_STOP_ACH0			BIT(8)
 #define  B_AX_STOP_ACH1			BIT(9)
 #define  B_AX_STOP_ACH2			BIT(10)
 #define  B_AX_STOP_ACH3			BIT(11)
+#define  B_AX_STOP_ACH4			BIT(12)
+#define  B_AX_STOP_ACH5			BIT(13)
+#define  B_AX_STOP_ACH6			BIT(14)
+#define  B_AX_STOP_ACH7			BIT(15)
 #define  B_AX_STOP_CH8			BIT(16)
 #define  B_AX_STOP_CH9			BIT(17)
+#define  WFO_HAXI_TX_STOP1_MASK		(B_AX_STOP_ACH0 | B_AX_STOP_ACH1 | \
+					 B_AX_STOP_ACH2 | B_AX_STOP_ACH3 | \
+					 B_AX_STOP_ACH4 | B_AX_STOP_ACH5 | \
+					 B_AX_STOP_ACH6 | B_AX_STOP_ACH7 | \
+					 B_AX_STOP_CH8 | B_AX_STOP_CH9)
 #define R_AX_TXBD_RWPTR_CLR1		0x1014U
 #define R_AX_HAXI_DMA_BUSY1		0x101CU
+#define  B_AX_CH12_BUSY			BIT(18)
 #define R_AX_HAXI_DMA_STOP2		0x11C0U
 #define  B_AX_TX_STOP2_ALL		GENMASK(1, 0)
+#define R_AX_HAXI_DMA_BUSY2		0x11C8U
+#define  B_AX_TX_BUSY2_ALL		GENMASK(1, 0)
 #define R_AX_RXBD_RWPTR_CLR_V1		0x1200U
 #define R_AX_HAXI_EXP_CTRL		0x1204U
 #define R_AX_HAXI_DMA_BUSY3		0x1208U
+#define  B_AX_RXQ_BUSY			BIT(0)
+#define  B_AX_RPQ_BUSY			BIT(1)
 #define R_AX_RXQ_RXBD_NUM_V1		0x1210U
 #define R_AX_RXQ_RXBD_IDX_V1		0x1218U
 #define R_AX_RPQ_RXBD_IDX_V1		0x121CU
 #define R_AX_RXQ_RXBD_DESA_L_V1		0x1220U
 #define R_AX_RXQ_RXBD_DESA_H_V1		0x1224U
 #define R_AX_RPQ_RXBD_DESA_L_V1		0x1228U
+#define R_AX_CMAC_FUNC_EN		0xC000U
+#define  B_AX_CMAC_EN			BIT(30)
 #define R_AX_AGG_LEN_HT_0		0xC614U
 #define R_AX_CTN_DRV_TXEN		0xC398U
+#define R_AX_CTRL_FLTR			0xCE24U
+#define R_AX_MGNT_FLTR			0xCE28U
+#define R_AX_DATA_FLTR			0xCE2CU
+#define R_AX_PPDU_STAT			0xCE40U
+#define  B_AX_PPDU_STAT_RPT_EN		BIT(0)
 #define R_AX_TXPKTCTL_B0_PRELD_CFG0	0x9F48U
 #define  B_AX_B0_PRELD_CAM_G0ENTNUM_MASK GENMASK(4, 0)
 #define  B_AX_B0_PRELD_CAM_G1ENTNUM_MASK GENMASK(12, 8)
@@ -492,6 +511,11 @@ struct wfo_pe {
 	bool traffic_busy;
 	u32 edca_be_saved;
 	bool edca_be_valid;
+	u32 saved_ctrl_fltr;
+	u32 saved_mgnt_fltr;
+	u32 saved_data_fltr;
+	u32 saved_ppdu_stat;
+	bool rx_ingress_paused;
 	u32 traffic_edca_saved[2];
 	u16 route_tim[RTL9617C_WFO_MAX_MACIDS];
 	u32 ps_grant_seq[RTL9617C_WFO_MAX_MACIDS];
@@ -1331,28 +1355,109 @@ static int wfo_ni_wifi_id(struct wfo_pe *pe, struct net_device *netdev)
 #endif
 }
 
+static void wfo_rx_ingress_pause(struct wfo_pe *pe)
+{
+	u32 func_en;
+
+	if (pe->rx_ingress_paused)
+		return;
+	func_en = wfo_read32(pe, R_AX_CMAC_FUNC_EN);
+	if (func_en == 0xffffffffU || func_en == 0xeaeaeaeaU ||
+	    !(func_en & B_AX_CMAC_EN))
+		return;
+	pe->saved_ctrl_fltr = wfo_read32(pe, R_AX_CTRL_FLTR);
+	pe->saved_mgnt_fltr = wfo_read32(pe, R_AX_MGNT_FLTR);
+	pe->saved_data_fltr = wfo_read32(pe, R_AX_DATA_FLTR);
+	pe->saved_ppdu_stat = wfo_read32(pe, R_AX_PPDU_STAT);
+	wfo_write32(pe, R_AX_CTRL_FLTR, 0);
+	wfo_write32(pe, R_AX_MGNT_FLTR, 0);
+	wfo_write32(pe, R_AX_DATA_FLTR, 0);
+	wfo_write32_clr(pe, R_AX_PPDU_STAT, B_AX_PPDU_STAT_RPT_EN);
+	pe->rx_ingress_paused = true;
+	/* Let any frame already past RMAC filter drain while RXDMA is live. */
+	usleep_range(100, 200);
+}
+
+static void wfo_rx_ingress_restore(struct wfo_pe *pe)
+{
+	u32 func_en;
+
+	if (!pe->rx_ingress_paused)
+		return;
+	pe->rx_ingress_paused = false;
+	func_en = wfo_read32(pe, R_AX_CMAC_FUNC_EN);
+	if (func_en == 0xffffffffU || func_en == 0xeaeaeaeaU ||
+	    !(func_en & B_AX_CMAC_EN))
+		return;
+	wfo_write32(pe, R_AX_CTRL_FLTR, pe->saved_ctrl_fltr);
+	wfo_write32(pe, R_AX_MGNT_FLTR, pe->saved_mgnt_fltr);
+	wfo_write32(pe, R_AX_DATA_FLTR, pe->saved_data_fltr);
+	wfo_write32(pe, R_AX_PPDU_STAT, pe->saved_ppdu_stat);
+}
+
 static void wfo_dma_pause(struct wfo_pe *pe)
 {
-	wfo_write32_set(pe, R_AX_HAXI_DMA_STOP1,
-			B_AX_STOP_ACH0 | B_AX_STOP_ACH1 | B_AX_STOP_ACH2 |
-			B_AX_STOP_ACH3 | B_AX_STOP_CH8 | B_AX_STOP_CH9 |
-			B_AX_STOP_RPQ | B_AX_STOP_RXQ);
+	u32 last;
+	int ret;
+
+	/*
+	 * Suppress CMAC RX ingress (MPDUs + PPDU status reports) before
+	 * stopping HAXI RXDMA so air traffic cannot overflow CMAC DMA TOP /
+	 * DMAC PLE and trigger B_AX_DMA_TOP_ERR_IND + L1 SER during ring
+	 * handovers or recovery windows.
+	 */
+	wfo_rx_ingress_pause(pe);
+
+	/*
+	 * Stop all V1 TX data channels (leaving CH12 H2C alone) and disable
+	 * RXDMA cleanly, then poll DMA_BUSY1/2/3 idle before disabling TXHCI.
+	 * Never assert B_AX_STOP_AXI_MST on a live V1 HAXIDMA radio.
+	 */
+	wfo_write32_set(pe, R_AX_HAXI_DMA_STOP1, WFO_HAXI_TX_STOP1_MASK);
 	wfo_write32_set(pe, R_AX_HAXI_DMA_STOP2, B_AX_TX_STOP2_ALL);
-	wfo_write32_clr(pe, R_AX_HAXI_INIT_CFG1,
-			B_AX_TXHCI_EN_V1 | B_AX_RXHCI_EN_V1);
-	wfo_write32_set(pe, R_AX_HAXI_INIT_CFG1, B_AX_STOP_AXI_MST);
+	wfo_write32_clr(pe, R_AX_HAXI_INIT_CFG1, B_AX_RXHCI_EN_V1);
+
+	ret = read_poll_timeout(wfo_read32, last,
+				!(last & WFO_HAXI_TX_STOP1_MASK),
+				10, 100000, false, pe, R_AX_HAXI_DMA_BUSY1);
+	if (ret) {
+		dev_warn(pe->host_dma_dev,
+			 "wfo radio%u TX DMA1 pause timed out (busy1=0x%08x)\n",
+			 pe->slot, last);
+		usleep_range(1000, 2000);
+	}
+	ret = read_poll_timeout(wfo_read32, last,
+				!(last & B_AX_TX_BUSY2_ALL),
+				10, 100000, false, pe, R_AX_HAXI_DMA_BUSY2);
+	if (ret) {
+		dev_warn(pe->host_dma_dev,
+			 "wfo radio%u TX DMA2 pause timed out (busy2=0x%08x)\n",
+			 pe->slot, last);
+		usleep_range(1000, 2000);
+	}
+	ret = read_poll_timeout(wfo_read32, last,
+				!(last & (B_AX_RXQ_BUSY | B_AX_RPQ_BUSY)),
+				10, 100000, false, pe, R_AX_HAXI_DMA_BUSY3);
+	if (ret) {
+		dev_warn(pe->host_dma_dev,
+			 "wfo radio%u RX DMA pause timed out (busy3=0x%08x)\n",
+			 pe->slot, last);
+		usleep_range(1000, 2000);
+	}
+
+	wfo_write32_clr(pe, R_AX_HAXI_INIT_CFG1, B_AX_TXHCI_EN_V1);
+	read_poll_timeout(wfo_read32, last, !(last & B_AX_CH12_BUSY),
+			  10, 10000, false, pe, R_AX_HAXI_DMA_BUSY1);
 }
 
 static void wfo_dma_resume(struct wfo_pe *pe)
 {
-	wfo_write32_clr(pe, R_AX_HAXI_DMA_STOP1,
-			B_AX_STOP_ACH0 | B_AX_STOP_ACH1 | B_AX_STOP_ACH2 |
-			B_AX_STOP_ACH3 | B_AX_STOP_CH8 | B_AX_STOP_CH9 |
-			B_AX_STOP_RPQ | B_AX_STOP_RXQ);
-	wfo_write32_clr(pe, R_AX_HAXI_DMA_STOP2, B_AX_TX_STOP2_ALL);
 	wfo_write32_clr(pe, R_AX_HAXI_INIT_CFG1, B_AX_STOP_AXI_MST);
+	wfo_write32_clr(pe, R_AX_HAXI_DMA_STOP1, WFO_HAXI_TX_STOP1_MASK);
+	wfo_write32_clr(pe, R_AX_HAXI_DMA_STOP2, B_AX_TX_STOP2_ALL);
 	wfo_write32_set(pe, R_AX_HAXI_INIT_CFG1,
 			B_AX_TXHCI_EN_V1 | B_AX_RXHCI_EN_V1);
+	wfo_rx_ingress_restore(pe);
 }
 
 static int wfo_rx_configure(struct wfo_pe *pe)
@@ -7333,8 +7438,7 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool wake_queues,
 	DECLARE_BITMAP(swd_save, RTL9617C_WFO_MAX_MACIDS);
 	unsigned long flags;
 	unsigned int macid;
-	u32 last;
-	int ret, rx_stop_err, tx_stop_err = 0;
+	int rx_stop_err, tx_stop_err = 0;
 	bool rx_dma_safe, tx_dma_safe;
 
 	mutex_lock(&pe->state_lock);
@@ -7367,23 +7471,6 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool wake_queues,
 		wfo_tx_pause(pe);
 
 	wfo_dma_pause(pe);
-	ret = read_poll_timeout(wfo_read32, last,
-				!(last & (GENMASK(11, 8) | BIT(16) | BIT(17))),
-				10, 100000, false, pe, R_AX_HAXI_DMA_BUSY1);
-	if (ret) {
-		dev_warn(pe->host_dma_dev,
-			 "wfo radio%u TX DMA pause timed out (busy1=0x%08x)\n",
-			 pe->slot, last);
-		usleep_range(1000, 2000);
-	}
-	ret = read_poll_timeout(wfo_read32, last, !(last & 3),
-				10, 100000, false, pe, R_AX_HAXI_DMA_BUSY3);
-	if (ret) {
-		dev_warn(pe->host_dma_dev,
-			 "wfo radio%u RX DMA pause timed out (busy3=0x%08x)\n",
-			 pe->slot, last);
-		usleep_range(1000, 2000);
-	}
 
 	/* Stop both PE0 (RX) and PE1 (TX) and detach shared IRQs before
 	 * cancelling deferred work or releasing any SKBs / DMA buffers.
@@ -7550,7 +7637,7 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool wake_queues,
 	if (restore_host) {
 		if (rx_dma_safe && tx_dma_safe) {
 			pe->host_ops->restore_irq(pe->host_ctx);
-			wfo_dma_resume(pe);
+			wfo_rx_ingress_restore(pe);
 			for_each_set_bit(macid, preload_save, RTL9617C_WFO_MAX_MACIDS) {
 				bool had_swd = test_bit(macid, swd_save);
 
@@ -7570,6 +7657,8 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool wake_queues,
 				"wfo radio%u PE still active (rx=%d tx=%d); skipping host PCIe DMA resume to avoid concurrent ring corruption\n",
 				pe->slot, rx_stop_err, tx_stop_err);
 		}
+	} else {
+		wfo_rx_ingress_restore(pe);
 	}
 	mutex_unlock(&pe->state_lock);
 	cancel_work_sync(&pe->a4_sync_work);
@@ -7626,8 +7715,6 @@ static void wfo_quiesce_for_reset(void *wfo_ctx)
 	unsigned long flags;
 	unsigned int macid;
 	bool tx_flushed;
-	u32 last;
-	int ret;
 
 	if (!pe)
 		return;
@@ -7684,23 +7771,6 @@ static void wfo_quiesce_for_reset(void *wfo_ctx)
 	wfo_try_pause_pe_for_reset(pe, false);
 
 	wfo_dma_pause(pe);
-	ret = read_poll_timeout(wfo_read32, last,
-				!(last & (GENMASK(11, 8) | BIT(16) | BIT(17))),
-				10, 100000, false, pe, R_AX_HAXI_DMA_BUSY1);
-	if (ret) {
-		dev_warn(pe->host_dma_dev,
-			 "wfo radio%u reset TX DMA pause timed out (busy1=0x%08x)\n",
-			 pe->slot, last);
-		usleep_range(1000, 2000);
-	}
-	ret = read_poll_timeout(wfo_read32, last, !(last & 3),
-				10, 100000, false, pe, R_AX_HAXI_DMA_BUSY3);
-	if (ret) {
-		dev_warn(pe->host_dma_dev,
-			 "wfo radio%u reset RX DMA pause timed out (busy3=0x%08x)\n",
-			 pe->slot, last);
-		usleep_range(1000, 2000);
-	}
 
 	if (READ_ONCE(pe->rx.attached))
 		pe_probe_stop_timeout(&pe->rx, 15000);
@@ -7852,7 +7922,7 @@ static void wfo_halt_and_reclaim(void *wfo_ctx)
 	pe->traffic_peer = 0;
 	pe->preload_rebal_ticks = 0;
 	pe->traffic_busy = false;
-	/* Intentionally preserve edca_be_saved/valid, saved_*, a4_db, mib, sta_ctrl. */
+	/* Intentionally preserve edca_be_saved/valid, rx_ingress_paused, saved_*, a4_db, mib, sta_ctrl. */
 	mutex_unlock(&pe->state_lock);
 }
 
@@ -7868,7 +7938,7 @@ static void wfo_restore_host_fallback(void *wfo_ctx)
 	wfo_sync_saved_tx_pn(pe);
 	wfo_sync_saved_tx_seq(pe);
 	pe->host_ops->restore_irq(pe->host_ctx);
-	wfo_dma_resume(pe);
+	wfo_rx_ingress_restore(pe);
 	for_each_set_bit(macid, pe->saved_preload_peers, RTL9617C_WFO_MAX_MACIDS) {
 		bool had_swd = test_bit(macid, pe->saved_swd_peers);
 
@@ -8043,6 +8113,7 @@ static void wfo_free_radio(void *wfo_ctx)
 		wfo_mc_unregister(pe);
 		pe_probe_quiesce_for_free(&pe->rx);
 		pe_probe_quiesce_for_free(&pe->tx);
+		wfo_rx_ingress_restore(pe);
 	}
 	cancel_work_sync(&pe->a4_sync_work);
 	cancel_delayed_work_sync(&pe->traffic_work);
@@ -8118,6 +8189,19 @@ static int wfo_attach(void *wfo_ctx)
 		mutex_unlock(&pe->uplink_lock);
 	}
 
+	/*
+	 * Pre-boot PE1/PE0 firmware engines and attach NI before quiescing
+	 * host IRQ/NAPI and pausing PCIe HAXI DMA so slow firmware loads and
+	 * MIPS core resets never extend the Wi-Fi DMA pause window.
+	 */
+	ret = pe_probe_prepare(&pe->tx);
+	if (ret)
+		goto err_alloc;
+	ret = pe_probe_prepare(&pe->rx);
+	if (ret)
+		goto err_alloc;
+	wfo_ni_prepare(pe);
+
 	pe->host_ops->quiesce_irq_napi(pe->host_ctx);
 	pe->scheduler_saved = wfo_read32(pe, R_AX_CTN_DRV_TXEN) & 0x3ffff;
 	wfo_dma_pause(pe);
@@ -8129,8 +8213,6 @@ static int wfo_attach(void *wfo_ctx)
 	ret = wfo_rx_configure(pe);
 	if (ret)
 		goto err;
-
-	wfo_ni_prepare(pe);
 
 	ret = wfo_tx_context_start(pe);
 	if (ret)
