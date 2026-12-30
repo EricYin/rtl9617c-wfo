@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef RTL_AX_TX_OWNERSHIP_H
 #define RTL_AX_TX_OWNERSHIP_H
+/* Request word5 bits 13:11 carry the 3-bit HIQ/BCMC multiport ID (0..4). */
+#define RTL_AX_TX_PORT_SHIFT 11U
+#define RTL_AX_TX_PORT_MASK (7U << RTL_AX_TX_PORT_SHIFT)
 /* Request word5 bit15 is independent of word4 bit23 (STA addressing). */
 #define RTL_AX_TX_AGG_PRELOAD (1U << 15)
 /* Request word5 bit31 marks a peer that requires hardware encryption so PE1
@@ -43,6 +46,8 @@ static inline unsigned int rtl_ax_tx_req_dma_word(unsigned int segment)
 #define RTL_AX_NI_COOKIES 0x35000
 /* Per-peer data statistics/policy are independent of recyclable request IDs. */
 #define RTL_AX_TX_PEER_STATS 0x38000
+/* Per-peer confirmed NI TX ACK count (128 * 4B = 0x200 in 0x38400..0x38fff gap). */
+#define RTL_AX_TX_PEER_ACKS 0x38800
 #define RTL_AX_TX_PEER_AMSDU 0x39000
 #define RTL_AX_TX_PEER_BSSID 0x39400
 /* PE-owned per-TID byte count, timer origin/armed and batch drain state. */

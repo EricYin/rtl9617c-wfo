@@ -20,7 +20,7 @@ struct net_device;
 struct seq_file;
 struct sk_buff;
 
-#define RTL9617C_WFO_ABI_VERSION	0x00010004U
+#define RTL9617C_WFO_ABI_VERSION	0x00010005U
 #define RTL9617C_WFO_KEEP_HW_PN		U64_MAX
 #define RTL9617C_WFO_KEEP_HW_PN_BIT	(1ULL << 63)
 #define RTL9617C_WFO_MAX_MACIDS		128U
@@ -102,6 +102,7 @@ struct rtl9617c_wfo_sta_caps {
 
 struct rtl9617c_wfo_tx_info {
 	u8 macid;
+	u8 port;
 	u8 ch_dma;
 	u8 tid;
 	u8 ampdu_num;
@@ -209,6 +210,8 @@ struct rtl9617c_wfo_host_ops {
 	void (*sync_tx_pn)(void *host_ctx, u8 macid, u8 keyidx, u64 tx_pn);
 	void (*account_ni_tx_airtime)(void *host_ctx, const u8 *sta_addr,
 				      const u8 *bssid, u8 ac, u32 bytes);
+	void (*account_ni_tx_ack)(void *host_ctx, const u8 *sta_addr,
+				  const u8 *bssid, u8 macid);
 	void (*sync_tx_seq)(void *host_ctx, u8 macid, u8 tid, u16 seq);
 	bool (*get_tx_seq)(void *host_ctx, u8 macid, u8 tid, u16 *seq);
 };

@@ -402,10 +402,13 @@ static void __attribute__((noinline)) pe_rpq(volatile u32 *mailbox, u8 *memory)
 					if (!forwarded) header_copy(out, (const u8 *)buffer, offset);
 					unaligned_word(out + offset + forwarded, (report & ~0x0fff0000U) | id << 16); forwarded += 4;
 				}
+				u32 acked = !(status || (report & BIT(31)));
+				if (acked)
+					(*(u32 *)(memory + RTL_AX_TX_PEER_ACKS + (report & 127) * 4))++;
 				owners[member * 2 + 1] = details | BIT(31) | status;
 				completions[completion_write] = member;
 				completion_write = (completion_write + 1) & RTL_AX_NI_COMPLETION_MASK;
-				reports++; failures += !!(status || (report & BIT(31)));
+				reports++; failures += !acked;
 			}
 			if (forwarded) {
 				word(out + 4, (wd & ~0x3fffU) | forwarded);
@@ -710,7 +713,8 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 	/* Original DATA metadata enables fallback for firmware-selected rates. */
 	if (!short_wd) {
 		word(page + 32, (rate & BIT(20) ? 0 : BIT(9) | BIT(10)) |
-			(rate & BIT(21) ? BIT(11) : 0));
+			(rate & BIT(21) ? BIT(11) : 0) |
+			(((aggregation >> RTL_AX_TX_PORT_SHIFT) & 7U) << 4));
 		/* Original TXSC keeps oversized MPDU retries within their PHY family;
 		 * smaller long-WD MPDUs still obey the radio's minimum retry rate
 		 * (e.g. OFDM6 on 5 GHz instead of CCK1). */
